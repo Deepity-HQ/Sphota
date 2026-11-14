@@ -1,6 +1,6 @@
 #!/bin/bash
-#SBATCH --job-name=DKPinit
-#SBATCH --time=04:00:00
+#SBATCH --job-name=DKPdepth
+#SBATCH --time=08:00:00
 #SBATCH --mem=32G
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
@@ -8,7 +8,7 @@
 #SBATCH --partition=nextgen
 #SBATCH --gres=gpu:a100:1
 #SBATCH --account=PAS0350
-#SBATCH --output=/users/PAS0350/rubaolee2008/Jack_rose1775/Sphota/logs/DKPinit.log
+#SBATCH --output=/users/PAS0350/rubaolee2008/Jack_rose1775/Sphota/logs/DKPdepth.log
 
 module load cuda/13.2.1
 module load cudnn/9.21.1.3-13
@@ -24,19 +24,24 @@ run() {
   uv run python -m sphota.main $B "$@" > "$L/$name.log" 2>&1 &
 }
 
-# Small forward init for DKP. One hidden layer, linear head, 1 settling step, no decay, 3 seeds.
-# Reference at 300k (default init, SGD on W and Psi, 3 seeds): 43.48% feedback on, 34.46% off.
-# Questions: does sd 0.01 lift SGD above 43.5%, and does ADAMW hold at 300k or run away?
-# Each log prints cos(Psi, W^T), |Psi| and |W| every 50k tokens.
-D="--hidden-layers 1 --pcn-class dkp --pcn-train-steps 1 --pcn-lmbda 0 --pcn-init-std 0.01"
-SGD="--pcn-optimizer SGD --psi-optimizer SGD --lr 1e-3"
-ADAM="--pcn-optimizer ADAMW --psi-optimizer ADAMW --lr 1e-4"
+# Does one-step DKP hold with depth? SGD on W and Psi, lr = fl = 1e-3, forward init sd 0.01,
+# linear head, 1 settling step, no decay.
+# Reference (1 hidden layer, 300k, 3 seeds): 46.16% feedback on, 31.19% off.
+# The [psi] line covers the output layer only; lower layers have no single W^T to compare with.
+D="--pcn-class dkp --pcn-train-steps 1 --pcn-lmbda 0 --pcn-init-std 0.01 --pcn-optimizer SGD --psi-optimizer SGD --lr 1e-3"
 
-for s in 0 1 2; do
-  run a_sgd_on_s$s    $D $SGD  --seed $s --pcn-feedback-rate 1e-3
-  run b_sgd_off_s$s   $D $SGD  --seed $s --pcn-feedback-rate 0
-  run c_adam_on_s$s   $D $ADAM --seed $s --pcn-feedback-rate 1e-4
-  run d_adam_off_s$s  $D $ADAM --seed $s --pcn-feedback-rate 0
+# 1. Two and three hidden layers, two seeds each: feedback at 1e-3, at 3e-4, and off.
+#    Local 30k-token checks: fl 1e-3 went non-finite on 2 of 4 deep runs (2 layers seed 0,
+#    3 layers seed 1); fl 3e-4 was stable on the one run tried, so both rates are here.
+for s in 0 1; do
+  for h in 2 3; do
+    run e_L${h}_on_s$s    $D --hidden-layers $h --seed $s --pcn-feedback-rate 1e-3
+    run e_L${h}_on3e4_s$s $D --hidden-layers $h --seed $s --pcn-feedback-rate 3e-4
+    run e_L${h}_off_s$s   $D --hidden-layers $h --seed $s --pcn-feedback-rate 0
+  done
 done
+
+# 2. One hidden layer on the full 1.1M stream: does |W| keep creeping up (1.1 -> 1.9 over 250k)?
+run e_L1_on_full  $D --hidden-layers 1 --seed 0 --pcn-feedback-rate 1e-3 --tokens 1100000
 
 wait
