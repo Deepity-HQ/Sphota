@@ -1,5 +1,5 @@
 #!/bin/bash
-#SBATCH --job-name=DKPdepth
+#SBATCH --job-name=DKPdecay
 #SBATCH --time=08:00:00
 #SBATCH --mem=32G
 #SBATCH --nodes=1
@@ -8,7 +8,7 @@
 #SBATCH --partition=nextgen
 #SBATCH --gres=gpu:a100:1
 #SBATCH --account=PAS0350
-#SBATCH --output=/users/PAS0350/rubaolee2008/Jack_rose1775/Sphota/logs/DKPdepth.log
+#SBATCH --output=/users/PAS0350/rubaolee2008/Jack_rose1775/Sphota/logs/DKPdecay.log
 
 module load cuda/13.2.1
 module load cudnn/9.21.1.3-13
@@ -24,24 +24,20 @@ run() {
   uv run python -m sphota.main $B "$@" > "$L/$name.log" 2>&1 &
 }
 
-# Does one-step DKP hold with depth? SGD on W and Psi, lr = fl = 1e-3, forward init sd 0.01,
-# linear head, 1 settling step, no decay.
-# Reference (1 hidden layer, 300k, 3 seeds): 46.16% feedback on, 31.19% off.
-# The [psi] line covers the output layer only; lower layers have no single W^T to compare with.
-D="--pcn-class dkp --pcn-train-steps 1 --pcn-lmbda 0 --pcn-init-std 0.01 --pcn-optimizer SGD --psi-optimizer SGD --lr 1e-3"
+# Weight decay for one-step DKP. Every diverged DKP run so far had --pcn-lmbda 0: Psi and W aligned,
+# then grew together until the output overflowed (1 layer: |W| 1.1 -> 108 by 850k, NaN by 900k).
+# Note: in pydeepity 0.1.0a8, under SGD lmbda decays W only, not Psi (Kolen-Pollack decays both).
+# Decay on Psi (--pcn-psi-decay) needs the next pydeepity release; these runs test W decay alone.
+# References with no decay: 1 layer 46.16% at 300k (3 seeds) but diverged by 900k;
+# 2 layers fl 3e-4 40.6% at 300k; 3 layers diverged at fl 1e-3 and 3e-4.
+D="--pcn-class dkp --pcn-train-steps 1 --pcn-init-std 0.01 --pcn-optimizer SGD --psi-optimizer SGD --lr 1e-3 --seed 0"
 
-# 1. Two and three hidden layers, two seeds each: feedback at 1e-3, at 3e-4, and off.
-#    Local 30k-token checks: fl 1e-3 went non-finite on 2 of 4 deep runs (2 layers seed 0,
-#    3 layers seed 1); fl 3e-4 was stable on the one run tried, so both rates are here.
-for s in 0 1; do
-  for h in 2 3; do
-    run e_L${h}_on_s$s    $D --hidden-layers $h --seed $s --pcn-feedback-rate 1e-3
-    run e_L${h}_on3e4_s$s $D --hidden-layers $h --seed $s --pcn-feedback-rate 3e-4
-    run e_L${h}_off_s$s   $D --hidden-layers $h --seed $s --pcn-feedback-rate 0
-  done
+for lm in 1e-5 1e-4 1e-3; do
+  # One hidden layer on the full 1.1M stream: does decay stop the runaway?
+  run w_L1_lmb$lm  $D --hidden-layers 1 --pcn-feedback-rate 1e-3 --pcn-lmbda $lm --tokens 1100000
+  # Two and three hidden layers at 300k, at the feedback rate that kept 2 layers stable.
+  run w_L2_lmb$lm  $D --hidden-layers 2 --pcn-feedback-rate 3e-4 --pcn-lmbda $lm
+  run w_L3_lmb$lm  $D --hidden-layers 3 --pcn-feedback-rate 3e-4 --pcn-lmbda $lm
 done
-
-# 2. One hidden layer on the full 1.1M stream: does |W| keep creeping up (1.1 -> 1.9 over 250k)?
-run e_L1_on_full  $D --hidden-layers 1 --seed 0 --pcn-feedback-rate 1e-3 --tokens 1100000
 
 wait

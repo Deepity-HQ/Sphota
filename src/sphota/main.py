@@ -336,6 +336,7 @@ class SphotaLM:
         center_weights: bool = False,
         pcn_optimizer: str = "ADAMW",
         dkp_align_psi: bool = False,
+        pcn_psi_decay: float | None = None,
     ):
         torch.manual_seed(seed)
         if model_type not in ("pcn", "mlp"):
@@ -420,6 +421,14 @@ class SphotaLM:
                 # Direct Kolen-Pollack: learned feedback weights send the output error straight to
                 # every hidden layer, so one settling step already trains all of them.
                 self.pcn = pd.DKPPCN(*layers, batch_size=1, device=DEVICE)
+                extra = {}
+                if pcn_psi_decay is not None:
+                    # Under SGD, lmbda decays W only; Kolen-Pollack needs the same decay on Psi.
+                    import inspect
+                    if "psi_decay" not in inspect.signature(self.pcn.configure).parameters:
+                        raise SystemExit("--pcn-psi-decay needs a pydeepity release with "
+                                         "DKPPCN.configure(psi_decay=...) (newer than 0.1.0a8)")
+                    extra["psi_decay"] = pcn_psi_decay
                 self.pcn.configure(
                     learning_rate=learning_rate,
                     inference_rate=pcn_inference_rate,
@@ -428,6 +437,7 @@ class SphotaLM:
                     optimizer=pcn_optimizer,
                     psi_optimizer=psi_optimizer,
                     center_weights=center_weights,
+                    **extra,
                 )
             else:
                 self.pcn = pd.FullPCN(*layers, batch_size=1, device=DEVICE)
@@ -759,6 +769,9 @@ def parse_args() -> argparse.Namespace:
                     help="PCN: re-center each layer's weight rows after every update (pydeepity >= 0.1.0a8)")
     ap.add_argument("--pcn-optimizer", choices=["ADAMW", "SGD"], default="ADAMW",
                     help="optimizer for the PCN's forward weights")
+    ap.add_argument("--pcn-psi-decay", type=float, default=None,
+                    help="DKP: decay on the feedback weights Psi (SGD: Psi *= 1 - decay each step); "
+                         "needs a pydeepity newer than 0.1.0a8")
     ap.add_argument("--dkp-align-psi", action="store_true",
                     help="DKP: start the output weights as the transpose of their feedback weights")
     ap.add_argument("--mlp-loss", choices=["ce", "mse"], default="ce",
@@ -841,5 +854,6 @@ if __name__ == "__main__":
         center_weights=args.center_weights,
         pcn_optimizer=args.pcn_optimizer,
         dkp_align_psi=args.dkp_align_psi,
+        pcn_psi_decay=args.pcn_psi_decay,
     )
     model.stream_learn(stream, decode_map, live_lam=args.lam, log_every=args.log_every)
