@@ -408,8 +408,8 @@ class SphotaLM:
 
         if model_type == "pcn":
             import deepity as pd                    # the pip package `pydeepity` installs the module `deepity`
-            from deepity.layer import GeLU, Linear, ReLU, Sigmoid
-            Act = GeLU if pcn_activation == "gelu" else ReLU
+            from deepity.layer import GeLU, Linear, ReLU, Sigmoid, TanH
+            Act = {"relu": ReLU, "gelu": GeLU, "tanh": TanH}[pcn_activation]
 
             layers = [Linear(net_in_dim, latent_dim), Act()]
             for _ in range(hidden_layers - 1):
@@ -709,6 +709,12 @@ class SphotaLM:
                         out = self._dkp_output_layer()
                         print(f"  [psi] cos(Psi, W^T) {self.psi_alignment():+.3f} | "
                               f"|Psi| {np.linalg.norm(out.psi):.2f} | |W| {np.linalg.norm(out.weights):.2f}")
+                        # every layer, input side first: |W| / |Psi| / max |belief| (L0's beliefs are the input)
+                        per = []
+                        for k, l in enumerate(self.pcn.layers[:-1]):   # the last is the output state, no W
+                            w = np.linalg.norm(l.weights) if l.weights.size else 0.0
+                            per.append(f"L{k} {w:.2f}/{np.linalg.norm(l.psi):.2f}/{np.abs(l.beliefs).max():.1f}")
+                        print("  [layers] |W|/|Psi|/max|z|: " + " | ".join(per))
 
         if verbose:
             print(metrics.summary())
@@ -763,7 +769,7 @@ def parse_args() -> argparse.Namespace:
                     help="smooth the one-hot targets of the PCN (0 = exact one-hot)")
     ap.add_argument("--pcn-init-std", type=float, default=0.0,
                     help="re-draw the PCN weights from normal(0, std); 0 keeps Deepity's default init")
-    ap.add_argument("--pcn-activation", choices=["relu", "gelu"], default="relu",
+    ap.add_argument("--pcn-activation", choices=["relu", "gelu", "tanh"], default="relu",
                     help="hidden activation of the PCN")
     ap.add_argument("--center-weights", action="store_true",
                     help="PCN: re-center each layer's weight rows after every update (pydeepity >= 0.1.0a8)")
