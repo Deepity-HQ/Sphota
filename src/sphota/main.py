@@ -34,6 +34,7 @@ Usage:
 import argparse
 import os
 import time
+from types import SimpleNamespace
 import urllib.request
 
 import numpy as np
@@ -534,6 +535,106 @@ class SphotaLM:
         a, b = out.psi, out.weights.T
         return float((a * b).sum() / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-30))
 
+    def _forward(self, seq: np.ndarray, i: int, net_traces: list, cache_traces: list,
+                 count_nonfinite: bool = True) -> SimpleNamespace:
+        """Both experts' predictions for seq[i] from the tokens before it, and the gate's mixing
+        weight. Nothing is learned here; stream_learn and generate both call it."""
+        # Memory expert
+        context = cache_prev = None
+        if self.memory_kind == "cache":
+            cache_prev = self.cache_table[int(seq[i - 1])].unsqueeze(0)
+            context = torch.cat([cache_prev, *cache_traces], dim=1)
+        mem_dist, mem_pred, mem_info = self._memory_vote(i, context)
+        p_cache = (1.0 - self.cache_eps) * mem_dist + self.cache_eps / self.vocab_size
+
+        # Network input: the last `window` embeddings (newest first) plus traces. Only the
+        # window rows of a learned table carry a gradient; traces are constants.
+        win_idx = torch.tensor([int(seq[max(i - 1 - j, 0)]) for j in range(self.window)], device=DEVICE)
+        window_emb = self.embedding.weight[win_idx] if self.learn_embeddings else self.cache_table[win_idx]
+        net_prev_val = window_emb[0].detach().clone().unsqueeze(0)
+        net_input = torch.cat([window_emb.reshape(1, -1), *net_traces], dim=1)
+        if self.pcn_sees_cache:
+            net_input = torch.cat([net_input, self.cache_table[mem_pred].unsqueeze(0)], dim=1)
+        if self.stack_memory:
+            net_input = torch.cat([net_input, mem_dist.unsqueeze(0), mem_info.unsqueeze(0)], dim=1)
+
+        logits = out_t = x_np = None
+        if self.model_type == "mlp":
+            logits = self.mlp(net_input)
+            if self.mlp_loss == "mse":
+                out_t = torch.sigmoid(logits).detach()
+                p_pcn = F.softmax(self.dkp_scale * out_t, dim=1).squeeze(0)
+            else:
+                p_pcn = F.softmax(logits.detach(), dim=1).squeeze(0)
+        else:
+            # 0 settling steps = plain feed-forward readout
+            x_np = net_input.detach().cpu().numpy().astype(np.float32)
+            logits_np = self.pcn.predict(x_np, inference_steps=0).reshape(1, -1).astype(np.float32)
+            out_t = torch.from_numpy(logits_np).to(DEVICE)
+            if self.pcn_class == "dkp":
+                p_pcn = F.softmax(self.dkp_scale * out_t, dim=1).squeeze(0)
+            else:
+                p_pcn = F.softmax(out_t, dim=1).squeeze(0)
+
+        # A diverged network (NaN/inf outputs) must not poison the mixture or the gate: fall back
+        # to a uniform guess for this token and count it.
+        if not bool(torch.isfinite(p_pcn).all()):
+            p_pcn = torch.full_like(p_pcn, 1.0 / self.vocab_size)
+            if count_nonfinite:
+                self.nonfinite_tokens += 1
+
+        # Routers: per-token lam from memory/network confidence
+        feats = self.gate_features(mem_dist, p_pcn, mem_info, mem_pred)
+        return SimpleNamespace(
+            context=context, cache_prev=cache_prev, mem_dist=mem_dist, mem_pred=mem_pred,
+            mem_info=mem_info, p_cache=p_cache, win_idx=win_idx, net_prev_val=net_prev_val,
+            x_np=x_np, logits=logits, out_t=out_t, p_pcn=p_pcn, feats=feats,
+            lam_route=1.0 - feats[0], lam_gate=torch.sigmoid(self.gate_w @ feats))
+
+    @torch.no_grad()
+    def generate(self, prompt: np.ndarray, n_tokens: int, temperature: float = 1.0,
+                 source: str = "adaptive", seed: int = 0) -> np.ndarray:
+        """Sample n_tokens after `prompt` with everything frozen (no learning while writing).
+
+        source: "adaptive" samples the gated mixture of network and n-gram, "net" the network
+        alone, "ngram" the n-gram alone. Call after stream_learn, which builds the n-gram.
+        """
+        if self.memory_kind != "ngram" or self.mem is None:
+            raise ValueError("generate needs the n-gram memory, built by stream_learn")
+        if len(prompt) < 1:
+            raise ValueError("generate needs a prompt of at least one token")
+        rng = np.random.default_rng(seed)
+        L = len(prompt)
+        seq = np.concatenate([np.asarray(prompt), np.zeros(n_tokens, dtype=np.asarray(prompt).dtype)])
+        table = self.embedding.weight if self.learn_embeddings else self.cache_table
+
+        # Rebuild the leaky traces as stream_learn has them before predicting seq[L]:
+        # they summarise every token before seq[L - 1].
+        net_traces = [torch.zeros(1, self.embed_dim, device=DEVICE) for _ in self.trace_decays]
+        for j in range(1, L):
+            prev = table[int(seq[j - 1])].unsqueeze(0)
+            net_traces = [d * t + (1.0 - d) * prev for d, t in zip(self.trace_decays, net_traces)]
+
+        saved_stream = self.mem.stream
+        self.mem.stream = seq                        # the n-gram reads its context from this array
+        try:
+            for i in range(L, L + n_tokens):
+                fw = self._forward(seq, i, net_traces, [], count_nonfinite=False)
+                if source == "net":
+                    p = fw.p_pcn
+                elif source == "ngram":
+                    p = fw.p_cache
+                else:
+                    p = fw.lam_gate * fw.p_pcn + (1.0 - fw.lam_gate) * fw.p_cache
+                p = p.double().cpu().numpy().clip(1e-300, None)
+                if temperature != 1.0:
+                    p = np.exp(np.log(p) / temperature - np.log(p).max() / temperature)
+                seq[i] = rng.choice(self.vocab_size, p=p / p.sum())
+                net_traces = [d * t + (1.0 - d) * fw.net_prev_val for d, t in zip(self.trace_decays, net_traces)]
+        finally:
+            self.mem.stream = saved_stream
+        return seq[L:]
+
     def stream_learn(self, stream: np.ndarray, decode_map: dict[int, str],
                      live_lam: float = 0.5, log_every: int = 10000,
                      verbose: bool = True) -> StreamMetrics:
@@ -567,52 +668,12 @@ class SphotaLM:
             prev_token = int(stream[i - 1])
             current_token = int(stream[i])
 
-            # Memory expert
-            context = None
-            if self.memory_kind == "cache":
-                cache_prev = self.cache_table[prev_token].unsqueeze(0)
-                context = torch.cat([cache_prev, *cache_traces], dim=1)
-            mem_dist, mem_pred, mem_info = self._memory_vote(i, context)
-            p_cache = (1.0 - self.cache_eps) * mem_dist + self.cache_eps / self.vocab_size
-
-            # Network input: the last `window` embeddings (newest first) plus traces. Only the
-            # window rows of a learned table carry a gradient; traces are constants.
-            win_idx = torch.tensor([int(stream[max(i - 1 - j, 0)]) for j in range(self.window)], device=DEVICE)
-            window_emb = self.embedding.weight[win_idx] if self.learn_embeddings else self.cache_table[win_idx]
-            net_prev_val = window_emb[0].detach().clone().unsqueeze(0)
-            net_input = torch.cat([window_emb.reshape(1, -1), *net_traces], dim=1)
-            if self.pcn_sees_cache:
-                net_input = torch.cat([net_input, self.cache_table[mem_pred].unsqueeze(0)], dim=1)
-            if self.stack_memory:
-                net_input = torch.cat([net_input, mem_dist.unsqueeze(0), mem_info.unsqueeze(0)], dim=1)
-
-            if self.model_type == "mlp":
-                logits = self.mlp(net_input)
-                if self.mlp_loss == "mse":
-                    out_t = torch.sigmoid(logits).detach()
-                    p_pcn = F.softmax(self.dkp_scale * out_t, dim=1).squeeze(0)
-                else:
-                    p_pcn = F.softmax(logits.detach(), dim=1).squeeze(0)
-            else:
-                # 0 settling steps = plain feed-forward readout
-                x_np = net_input.detach().cpu().numpy().astype(np.float32)
-                logits_np = self.pcn.predict(x_np, inference_steps=0).reshape(1, -1).astype(np.float32)
-                out_t = torch.from_numpy(logits_np).to(DEVICE)
-                if self.pcn_class == "dkp":
-                    p_pcn = F.softmax(self.dkp_scale * out_t, dim=1).squeeze(0)
-                else:
-                    p_pcn = F.softmax(out_t, dim=1).squeeze(0)
-
-            # A diverged network (NaN/inf outputs) must not poison the mixture or the gate: fall back
-            # to a uniform guess for this token and count it.
-            if not bool(torch.isfinite(p_pcn).all()):
-                p_pcn = torch.full_like(p_pcn, 1.0 / self.vocab_size)
-                self.nonfinite_tokens += 1
-
-            # Routers: per-token lam from memory/network confidence
-            feats = self.gate_features(mem_dist, p_pcn, mem_info, mem_pred)
-            lam_route = 1.0 - feats[0]
-            lam_gate = torch.sigmoid(self.gate_w @ feats)
+            fw = self._forward(stream, i, net_traces, cache_traces)
+            context, cache_prev = fw.context, fw.cache_prev
+            mem_dist, mem_pred, mem_info, p_cache = fw.mem_dist, fw.mem_pred, fw.mem_info, fw.p_cache
+            win_idx, net_prev_val, x_np = fw.win_idx, fw.net_prev_val, fw.x_np
+            logits, out_t, p_pcn = fw.logits, fw.out_t, fw.p_pcn
+            feats, lam_route, lam_gate = fw.feats, fw.lam_route, fw.lam_gate
 
             # Mixtures, gathered in one device->CPU transfer
             lams = [*LAM_GRID, lam_route, lam_gate]
@@ -805,7 +866,30 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--pcn-sees-cache", action="store_true",
                     help="also feed the memory's guess into the network (default off, keeps the two independent)")
     ap.add_argument("--log-every", type=int, default=10000)
+    ap.add_argument("--generate", type=int, default=0,
+                    help="after training, write this many tokens (frozen model; needs --memory ngram)")
+    ap.add_argument("--prompt", default="",
+                    help="text to continue (default: the last 64 tokens of the training stream)")
+    ap.add_argument("--temperature", type=float, default=0.8, help="sampling temperature for --generate")
+    ap.add_argument("--gen-sources", default="adaptive,net,ngram",
+                    help="comma list of what to sample from: adaptive (gated mix), net, ngram")
     return ap.parse_args()
+
+
+def encode_prompt(text: str, decode_map: dict[int, str]) -> np.ndarray:
+    """Greedy longest-match encoding with the stream's own token strings (exact for chars)."""
+    lookup = {s: t for t, s in decode_map.items() if s}
+    longest = max(len(s) for s in lookup)
+    ids, k = [], 0
+    while k < len(text):
+        for n in range(min(longest, len(text) - k), 0, -1):
+            if text[k:k + n] in lookup:
+                ids.append(lookup[text[k:k + n]])
+                k += n
+                break
+        else:
+            raise SystemExit(f"--prompt: {text[k]!r} is not in the vocabulary")
+    return np.array(ids, dtype=np.int32)
 
 
 if __name__ == "__main__":
@@ -863,3 +947,11 @@ if __name__ == "__main__":
         pcn_psi_decay=args.pcn_psi_decay,
     )
     model.stream_learn(stream, decode_map, live_lam=args.lam, log_every=args.log_every)
+
+    if args.generate > 0:
+        prompt = encode_prompt(args.prompt, decode_map) if args.prompt else stream[-64:]
+        print(f"\n[Generate] {args.generate} tokens at temperature {args.temperature}; "
+              f"prompt: {''.join(decode_map[int(t)] for t in prompt)!r}")
+        for src in [x.strip() for x in args.gen_sources.split(",") if x.strip()]:
+            out = model.generate(prompt, args.generate, args.temperature, src, seed=args.seed)
+            print(f"\n--- {src} ---\n{''.join(decode_map[int(t)] for t in out)}")
