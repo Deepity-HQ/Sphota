@@ -17,3 +17,5 @@ venv/
 # Local configuration and Slurm output
 .env
 /logs/*.log
+# Saved models (--save)
+/models/
