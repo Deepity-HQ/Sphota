@@ -338,6 +338,7 @@ class SphotaLM:
         pcn_optimizer: str = "ADAMW",
         dkp_align_psi: bool = False,
         pcn_psi_decay: float | None = None,
+        dkp_cross_entropy: bool = False,
     ):
         torch.manual_seed(seed)
         if model_type not in ("pcn", "mlp"):
@@ -361,6 +362,8 @@ class SphotaLM:
         # DKPPCN has a squared-error head, so its raw outputs are scored as softmax(scale * out);
         # the scale is one scalar learned online on the log-loss.
         self.dkp_scale = dkp_scale
+        # With a cross-entropy output the DKP outputs are logits: no scale is needed or learned.
+        self.dkp_ce = pcn_class == "dkp" and dkp_cross_entropy
         self.psi_optimizer = psi_optimizer
         self.dkp_head = dkp_head
         self.label_smooth = label_smooth
@@ -430,6 +433,13 @@ class SphotaLM:
                         raise SystemExit("--pcn-psi-decay needs a pydeepity release with "
                                          "DKPPCN.configure(psi_decay=...) (newer than 0.1.0a8)")
                     extra["psi_decay"] = pcn_psi_decay
+                if dkp_cross_entropy:
+                    # Output error softmax(out) - target, carried by Psi to the hidden layers.
+                    import inspect
+                    if "use_cross_entropy" not in inspect.signature(self.pcn.configure).parameters:
+                        raise SystemExit("--dkp-cross-entropy needs a pydeepity release with "
+                                         "DKPPCN.configure(use_cross_entropy=...) (newer than 0.1.0a8)")
+                    extra["use_cross_entropy"] = True
                 self.pcn.configure(
                     learning_rate=learning_rate,
                     inference_rate=pcn_inference_rate,
@@ -571,7 +581,7 @@ class SphotaLM:
             x_np = net_input.detach().cpu().numpy().astype(np.float32)
             logits_np = self.pcn.predict(x_np, inference_steps=0).reshape(1, -1).astype(np.float32)
             out_t = torch.from_numpy(logits_np).to(DEVICE)
-            if self.pcn_class == "dkp":
+            if self.pcn_class == "dkp" and not self.dkp_ce:
                 p_pcn = F.softmax(self.dkp_scale * out_t, dim=1).squeeze(0)
             else:
                 p_pcn = F.softmax(out_t, dim=1).squeeze(0)
@@ -652,7 +662,7 @@ class SphotaLM:
                   f"lr={self.lr} | embed_lr={self.embed_lr} | lr_halflife={self.lr_halflife or 'off'} | "
                   f"pcn_sees_cache={self.pcn_sees_cache}\n"
                   f"       pcn_epc={self.pcn_epc} | pcn_inference_rate={self.pcn_inference_rate} | "
-                  f"pcn_feedback_rate={self.pcn_feedback_rate} | pcn_lmbda={self.pcn_lmbda} | pcn_train_steps={self.pcn_train_steps} | pcn_class={self.pcn_class} | psi_opt={self.psi_optimizer} | head={self.dkp_head} | smooth={self.label_smooth} | stack_memory={self.stack_memory} | act={self.pcn_activation} | center={self.center_weights} | init_std={self.pcn_init_std} | device={DEVICE}")
+                  f"pcn_feedback_rate={self.pcn_feedback_rate} | pcn_lmbda={self.pcn_lmbda} | pcn_train_steps={self.pcn_train_steps} | pcn_class={self.pcn_class} | psi_opt={self.psi_optimizer} | head={self.dkp_head} | smooth={self.label_smooth} | stack_memory={self.stack_memory} | act={self.pcn_activation} | center={self.center_weights} | init_std={self.pcn_init_std} | dkp_ce={self.dkp_ce} | device={DEVICE}")
 
         char_len = np.array([len(decode_map[t]) for t in range(self.vocab_size)], dtype=np.int64)
         mem_label = "cache" if self.memory_kind == "cache" else "ngram"
@@ -728,7 +738,7 @@ class SphotaLM:
                 one_hot[:] = self.label_smooth / self.vocab_size
                 one_hot[0, current_token] = 1.0 - self.label_smooth + self.label_smooth / self.vocab_size
                 self.pcn.train_step(x_np, one_hot, inference_steps=self.pcn_train_steps)
-                if self.pcn_class == "dkp":
+                if self.pcn_class == "dkp" and not self.dkp_ce:
                     o = out_t.squeeze(0)                            # d(-log p_true)/d(scale) = -(o_true - E_p[o])
                     grad_s = -(o[current_token] - (p_pcn * o).sum()).item()
                     self.dkp_scale = float(np.clip(self.dkp_scale - 0.05 * grad_s, 1.0, 200.0))
@@ -839,6 +849,9 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--pcn-psi-decay", type=float, default=None,
                     help="DKP: decay on the feedback weights Psi (SGD: Psi *= 1 - decay each step); "
                          "needs a pydeepity newer than 0.1.0a8")
+    ap.add_argument("--dkp-cross-entropy", action="store_true",
+                    help="DKP: softmax cross-entropy output (error softmax(out) - target); "
+                         "needs a pydeepity newer than 0.1.0a8")
     ap.add_argument("--dkp-align-psi", action="store_true",
                     help="DKP: start the output weights as the transpose of their feedback weights")
     ap.add_argument("--mlp-loss", choices=["ce", "mse"], default="ce",
@@ -945,6 +958,7 @@ if __name__ == "__main__":
         pcn_optimizer=args.pcn_optimizer,
         dkp_align_psi=args.dkp_align_psi,
         pcn_psi_decay=args.pcn_psi_decay,
+        dkp_cross_entropy=args.dkp_cross_entropy,
     )
     model.stream_learn(stream, decode_map, live_lam=args.lam, log_every=args.log_every)
 
