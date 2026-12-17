@@ -32,6 +32,7 @@ Usage:
 """
 
 import argparse
+import json
 import os
 import time
 from types import SimpleNamespace
@@ -645,6 +646,86 @@ class SphotaLM:
             self.mem.stream = saved_stream
         return seq[L:]
 
+    # ------------------------------------------------------------------
+    # Save / load
+    # ------------------------------------------------------------------
+    # A saved model is a directory:
+    #   sphota.json      constructor arguments, vocabulary, tokens trained, the last stream tokens
+    #   net.safetensors  the Deepity network (PCN runs): a training checkpoint when the installed
+    #                    pydeepity has save_checkpoint (weights + optimizer state), else plain weights
+    #   state.pt         everything else: embeddings and their optimizer, gate, DKP scale, the DFA
+    #                    projection, the MLP (control runs) and the n-gram counts
+
+    def save(self, path: str, config: dict, decode_map: dict[int, str], tokens_trained: int,
+             tail: np.ndarray) -> None:
+        os.makedirs(path, exist_ok=True)
+        net_file = os.path.join(path, "net.safetensors")
+        if self.model_type == "pcn":
+            if hasattr(self.pcn, "save_checkpoint"):
+                self.pcn.save_checkpoint(net_file, {"tokens_trained": tokens_trained})
+            else:
+                self.pcn.save(net_file)
+        state = {
+            "embedding": self.embedding.weight.detach().cpu(),
+            "cache_table": self.cache_table.cpu(),
+            "gate_w": self.gate_w.cpu(),
+            "dkp_scale": self.dkp_scale,
+            "nonfinite_tokens": self.nonfinite_tokens,
+            "embed_opt": self.embed_opt.state_dict() if self.learn_embeddings else None,
+            "dfa_proj": self.dfa_proj.cpu() if hasattr(self, "dfa_proj") else None,
+            "mlp": self.mlp.state_dict() if self.model_type == "mlp" else None,
+            "net_opt": self.net_opt.state_dict() if self.model_type == "mlp" else None,
+            "mem": None if self.mem is None else {k: v for k, v in vars(self.mem).items() if k != "stream"},
+        }
+        torch.save(state, os.path.join(path, "state.pt"))
+        meta = {
+            "format": 1,
+            "config": config,
+            "decode_map": {str(k): v for k, v in decode_map.items()},
+            "tokens_trained": tokens_trained,
+            "tail": [int(t) for t in tail],
+            "net_kind": "checkpoint" if self.model_type == "pcn" and hasattr(self.pcn, "save_checkpoint")
+                        else "weights",
+        }
+        with open(os.path.join(path, "sphota.json"), "w") as f:
+            json.dump(meta, f, indent=1)
+
+    @classmethod
+    def load(cls, path: str) -> tuple["SphotaLM", dict]:
+        """Rebuild a saved model. Returns (model, meta); meta["decode_map"] has int keys."""
+        with open(os.path.join(path, "sphota.json")) as f:
+            meta = json.load(f)
+        meta["decode_map"] = {int(k): v for k, v in meta["decode_map"].items()}
+        cfg = dict(meta["config"])
+        cfg["trace_decays"] = tuple(cfg["trace_decays"])
+        model = cls(**cfg)
+        if model.model_type == "pcn":
+            net_file = os.path.join(path, "net.safetensors")
+            if meta["net_kind"] == "checkpoint":
+                model.pcn.load_checkpoint(net_file)
+            else:
+                model.pcn.load(net_file)
+        state = torch.load(os.path.join(path, "state.pt"), map_location=DEVICE, weights_only=False)
+        with torch.no_grad():
+            model.embedding.weight.copy_(state["embedding"])
+        model.cache_table = state["cache_table"].to(DEVICE)
+        model.gate_w = state["gate_w"].to(DEVICE)
+        model.dkp_scale = state["dkp_scale"]
+        model.nonfinite_tokens = state["nonfinite_tokens"]
+        if state["embed_opt"] is not None:
+            model.embed_opt.load_state_dict(state["embed_opt"])
+        if state["dfa_proj"] is not None:
+            model.dfa_proj = state["dfa_proj"].to(DEVICE)
+        if state["mlp"] is not None:
+            model.mlp.load_state_dict(state["mlp"])
+            model.net_opt.load_state_dict(state["net_opt"])
+        if state["mem"] is not None:
+            kind = InterpNgram if model.ngram_rows_bits == 0 else HashedInterpNgram
+            model.mem = kind.__new__(kind)
+            vars(model.mem).update(state["mem"])
+            model.mem.stream = np.zeros(0, dtype=np.int32)    # generate() swaps its own sequence in
+        return model, meta
+
     def stream_learn(self, stream: np.ndarray, decode_map: dict[int, str],
                      live_lam: float = 0.5, log_every: int = 10000,
                      verbose: bool = True) -> StreamMetrics:
@@ -886,6 +967,10 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--temperature", type=float, default=0.8, help="sampling temperature for --generate")
     ap.add_argument("--gen-sources", default="adaptive,net,ngram",
                     help="comma list of what to sample from: adaptive (gated mix), net, ngram")
+    ap.add_argument("--save", default="", help="after training, save the model to this directory")
+    ap.add_argument("--load", default="",
+                    help="load a saved model directory instead of training (model flags are taken from it); "
+                         "use with --generate")
     return ap.parse_args()
 
 
@@ -908,59 +993,70 @@ def encode_prompt(text: str, decode_map: dict[int, str]) -> np.ndarray:
 if __name__ == "__main__":
     args = parse_args()
 
-    text = load_text(args.data)
-    if args.tokenizer == "bpe":
-        stream, vocab_size, decode_map = bpe_stream(text, args.bpe_vocab)
-    elif args.tokenizer == "byte":
-        stream, vocab_size, decode_map = byte_stream(text)
+    if args.load:
+        model, meta = SphotaLM.load(args.load)
+        decode_map = meta["decode_map"]
+        print(f"[Load] {args.load}: {meta['tokens_trained']} tokens trained | "
+              f"model={model.model_type} pcn_class={model.pcn_class} layers={model.hidden_layers}x{model.latent_dim}")
+        stream = np.array(meta["tail"], dtype=np.int32)       # default prompt source
     else:
-        stream, vocab_size, decode_map = char_stream(text)
+        text = load_text(args.data)
+        if args.tokenizer == "bpe":
+            stream, vocab_size, decode_map = bpe_stream(text, args.bpe_vocab)
+        elif args.tokenizer == "byte":
+            stream, vocab_size, decode_map = byte_stream(text)
+        else:
+            stream, vocab_size, decode_map = char_stream(text)
 
-    stream = stream[args.start: args.start + args.tokens if args.tokens > 0 else None]
+        stream = stream[args.start: args.start + args.tokens if args.tokens > 0 else None]
 
-    model = SphotaLM(
-        vocab_size=vocab_size,
-        latent_dim=args.latent_dim,
-        trace_decays=tuple(float(d) for d in args.trace_decays.split(",") if d.strip()),
-        top_k=args.top_k,
-        learning_rate=args.lr,
-        pcn_sees_cache=args.pcn_sees_cache,
-        cache_size=len(stream),
-        gate_lr=args.gate_lr,
-        cache_temp=args.cache_temp,
-        cache_eps=args.cache_eps,
-        seed=args.seed,
-        model_type=args.model_type,
-        learn_embeddings=not args.freeze_embeddings,
-        embed_lr=args.embed_lr,
-        pcn_epc=args.pcn_epc,
-        pcn_inference_rate=args.pcn_inference_rate,
-        pcn_feedback_rate=args.pcn_feedback_rate,
-        memory=args.memory,
-        ngram_order=args.ngram_order,
-        ngram_rows_bits=args.ngram_rows_bits,
-        window=args.window,
-        hidden_layers=args.hidden_layers,
-        lr_halflife=args.lr_halflife,
-        pcn_lmbda=args.pcn_lmbda,
-        pcn_train_steps=args.pcn_train_steps,
-        freeze_first_layer=args.freeze_first_layer,
-        freeze_hidden=args.freeze_hidden,
-        pcn_class=args.pcn_class,
-        stack_memory=args.stack_memory,
-        psi_optimizer=args.psi_optimizer,
-        dkp_head=args.dkp_head,
-        label_smooth=args.label_smooth,
-        mlp_loss=args.mlp_loss,
-        pcn_init_std=args.pcn_init_std,
-        pcn_activation=args.pcn_activation,
-        center_weights=args.center_weights,
-        pcn_optimizer=args.pcn_optimizer,
-        dkp_align_psi=args.dkp_align_psi,
-        pcn_psi_decay=args.pcn_psi_decay,
-        dkp_cross_entropy=args.dkp_cross_entropy,
-    )
-    model.stream_learn(stream, decode_map, live_lam=args.lam, log_every=args.log_every)
+        config = dict(
+            vocab_size=vocab_size,
+            latent_dim=args.latent_dim,
+            trace_decays=tuple(float(d) for d in args.trace_decays.split(",") if d.strip()),
+            top_k=args.top_k,
+            learning_rate=args.lr,
+            pcn_sees_cache=args.pcn_sees_cache,
+            cache_size=len(stream),
+            gate_lr=args.gate_lr,
+            cache_temp=args.cache_temp,
+            cache_eps=args.cache_eps,
+            seed=args.seed,
+            model_type=args.model_type,
+            learn_embeddings=not args.freeze_embeddings,
+            embed_lr=args.embed_lr,
+            pcn_epc=args.pcn_epc,
+            pcn_inference_rate=args.pcn_inference_rate,
+            pcn_feedback_rate=args.pcn_feedback_rate,
+            memory=args.memory,
+            ngram_order=args.ngram_order,
+            ngram_rows_bits=args.ngram_rows_bits,
+            window=args.window,
+            hidden_layers=args.hidden_layers,
+            lr_halflife=args.lr_halflife,
+            pcn_lmbda=args.pcn_lmbda,
+            pcn_train_steps=args.pcn_train_steps,
+            freeze_first_layer=args.freeze_first_layer,
+            freeze_hidden=args.freeze_hidden,
+            pcn_class=args.pcn_class,
+            stack_memory=args.stack_memory,
+            psi_optimizer=args.psi_optimizer,
+            dkp_head=args.dkp_head,
+            label_smooth=args.label_smooth,
+            mlp_loss=args.mlp_loss,
+            pcn_init_std=args.pcn_init_std,
+            pcn_activation=args.pcn_activation,
+            center_weights=args.center_weights,
+            pcn_optimizer=args.pcn_optimizer,
+            dkp_align_psi=args.dkp_align_psi,
+            pcn_psi_decay=args.pcn_psi_decay,
+            dkp_cross_entropy=args.dkp_cross_entropy,
+        )
+        model = SphotaLM(**config)
+        model.stream_learn(stream, decode_map, live_lam=args.lam, log_every=args.log_every)
+        if args.save:
+            model.save(args.save, config, decode_map, len(stream), stream[-64:])
+            print(f"[Save] model written to {args.save}")
 
     if args.generate > 0:
         prompt = encode_prompt(args.prompt, decode_map) if args.prompt else stream[-64:]
