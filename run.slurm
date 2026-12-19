@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=DKPablate
-#SBATCH --time=16:00:00
+#SBATCH --time=06:00:00
 #SBATCH --mem=64G
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
@@ -14,6 +14,12 @@ module load cuda/13.2.1
 module load cudnn/9.21.1.3-13
 source .venv/bin/activate
 export PYTHONUNBUFFERED=1
+
+# Run on CPU, one thread per run. Sphota trains at batch size 1, where the GPU only adds launch and
+# copy overhead: the 1-layer DKP run did 55 tok/s on the A100 (11 runs sharing it) vs ~1,330 tok/s on
+# a laptop CPU. The GPU pays off once training is batched over many streams.
+export CUDA_VISIBLE_DEVICES=""
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 
 L=/users/PAS0350/rubaolee2008/Jack_rose1775/Sphota/logs
 M=/users/PAS0350/rubaolee2008/Jack_rose1775/Sphota/models
