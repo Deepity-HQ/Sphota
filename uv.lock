@@ -1338,18 +1338,18 @@ wheels = [
 
 [[package]]
 name = "pydeepity"
-version = "0.1.0a8"
+version = "0.1.0a9"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
     { name = "rich" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/df/2f/c05566c466557b34d8c8d0b1bfdd44cd3d64b4362e3b3761ed76127dfb9e/pydeepity-0.1.0a8.tar.gz", hash = "sha256:9738604e94d3390dd760f6181836056d273fd0918caa8b0097fad54e7be403e2", size = 13168180, upload-time = "2026-11-12T16:21:46.84Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/65/2d/cc20b10690f465d380d502cbf30564934e7c50fd71d26f2ecb035d733802/pydeepity-0.1.0a9.tar.gz", hash = "sha256:e6f779eddb9e98f326699b57158753b9057f40ed7a23a733d5ff11532d6b431b", size = 10124203, upload-time = "2026-12-18T03:37:28.007Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/26/e4/9d31e512643db1eb51946034289b68b8893e18dc7a4485ca7d5c1c581f52/pydeepity-0.1.0a8-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:b3c658d9ae3e635a2461b4449b91a3b066ff2fc836c364013282431eda5bccf7", size = 35202094, upload-time = "2026-11-12T16:21:33.909Z" },
-    { url = "https://files.pythonhosted.org/packages/47/00/f13be033bb6c7a08455d14d9fdf719e90e1d9b8249ae19eb8bd2b82980e9/pydeepity-0.1.0a8-cp312-cp312-win_amd64.whl", hash = "sha256:60a0e82f6a407e053266a63778b4fb564ceaf1758a3d99b99847f7dae00282d6", size = 34711949, upload-time = "2026-11-12T16:21:37.38Z" },
-    { url = "https://files.pythonhosted.org/packages/71/ca/5305f447d97d373e43720806b8fb8adf22f66bcd6f575a66a355921f20f3/pydeepity-0.1.0a8-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:80c6fe1e450f4e07493d56a78316a10a3717cde155be0e138420d02423033124", size = 35202307, upload-time = "2026-11-12T16:21:40.667Z" },
-    { url = "https://files.pythonhosted.org/packages/55/9f/2e96c53e97ccbfe4783ed2b15b8d1c6b4d577136b8db5577529cb79754ac/pydeepity-0.1.0a8-cp313-cp313-win_amd64.whl", hash = "sha256:086c1b45c50a387dd74a38d0e40fec1757f83779e64a4798db03c3df84d1e3a8", size = 34711940, upload-time = "2026-11-12T16:21:44.089Z" },
+    { url = "https://files.pythonhosted.org/packages/1f/50/095c47227dfd6d5c8090e0ed5fbe302a5c011c07403b9a5399b46f5fd818/pydeepity-0.1.0a9-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:09c5ae8000dfa2c41f0cd1dad58c80b2d288888ac67bd60e046bb29e72159ab2", size = 42557583, upload-time = "2026-12-18T03:37:16.904Z" },
+    { url = "https://files.pythonhosted.org/packages/02/4f/7fbe5b63e9aa5d4c6e854f8b9e9a8835f1c9db6b6aa003e38e01ca291b5d/pydeepity-0.1.0a9-cp312-cp312-win_amd64.whl", hash = "sha256:be4e79ee2c4f4209f2b8524fb5a6a8b0c06b007d822e348089df14dbb2bd2fd0", size = 34905670, upload-time = "2026-12-18T03:37:19.895Z" },
+    { url = "https://files.pythonhosted.org/packages/56/4d/21ec4ee88a9769df0e022f12c9bef70b71255c469753ecf19725a605aac6/pydeepity-0.1.0a9-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:f8bedbd822228f21777381408dab73adf64b2ccc292c3a9d7674cb9cec3b90ce", size = 42557752, upload-time = "2026-12-18T03:37:22.699Z" },
+    { url = "https://files.pythonhosted.org/packages/eb/bc/d566ad62497dc72b8a10bc637c8fa4b02300ffe71ed9b92db9fbbc99690a/pydeepity-0.1.0a9-cp313-cp313-win_amd64.whl", hash = "sha256:a1824055cc290e0810c968a8973cf3408511e41e30294794abb09f754cc9bfcd", size = 34905592, upload-time = "2026-12-18T03:37:25.653Z" },
 ]
 
 [package.optional-dependencies]
@@ -1473,7 +1473,7 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=5.1.0" },
     { name = "numpy", specifier = ">=2.5.4" },
-    { name = "pydeepity", extras = ["cuda"], specifier = ">=0.1.0a8" },
+    { name = "pydeepity", extras = ["cuda"], specifier = ">=0.1.0a9" },
     { name = "rich", specifier = ">=15.0.0" },
     { name = "tokenizers", specifier = ">=0.23.3" },
     { name = "torch", specifier = ">=2.14.1" },
