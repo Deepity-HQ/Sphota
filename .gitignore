@@ -6,7 +6,6 @@ __pycache__/
 /build/
 /dist/
 *.egg-info/
-/pydeepity/*.so
 
 # Local environments and tool caches
 .venv/
@@ -18,3 +17,5 @@ venv/
 # Local configuration and Slurm output
 .env
 /logs/*.log
+# Saved models (--save)
+/models/

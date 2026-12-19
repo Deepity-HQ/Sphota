@@ -5,7 +5,7 @@ Two predictors run side by side on one stream, and their probabilities are mixed
   * FastCache: nearest-neighbour memory keyed on the raw context
     (previous-token embedding + leaky traces). It votes over the next tokens
     of its top-k most similar past contexts -> a distribution over the vocab.
-  * Network (pydeepity FullPCN with a cross-entropy head, or --model-type mlp: a
+  * Network (deepity FullPCN with a cross-entropy head, or --model-type mlp: a
     plain PyTorch MLP of the same shape trained online with Adam): logits over the
     vocab from the same context, trained online one token at a time. Its token
     embeddings are learned online too (unless --freeze-embeddings). The cache keeps
@@ -32,8 +32,10 @@ Usage:
 """
 
 import argparse
+import json
 import os
 import time
+from types import SimpleNamespace
 import urllib.request
 
 import numpy as np
@@ -283,6 +285,23 @@ class StreamMetrics:
 # Model
 # ----------------------------------------------------------------------------
 
+class ResidualMLP(nn.Module):
+    """The control MLP with a skip connection on every middle hidden layer (h = h + act(W h + b)),
+    matching FullPCN's use_residual_connections."""
+
+    def __init__(self, layers: list[nn.Module]):
+        super().__init__()
+        self.inp = nn.Sequential(layers[0], layers[1])
+        self.mid = nn.ModuleList(nn.Sequential(layers[k], layers[k + 1]) for k in range(2, len(layers) - 1, 2))
+        self.out = layers[-1]
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.inp(x)
+        for block in self.mid:
+            h = h + block(h)
+        return self.out(h)
+
+
 class SphotaLM:
     """Memory expert + online network, mixed by a learned gate.
 
@@ -320,14 +339,40 @@ class SphotaLM:
         window: int = 1,
         hidden_layers: int = 1,
         lr_halflife: int = 0,
+        pcn_lmbda: float = 0.0,
+        pcn_train_steps: int = 1,
+        freeze_first_layer: bool = False,
+        freeze_hidden: bool = False,
+        pcn_class: str = "full",
+        stack_memory: bool = False,
+        dkp_scale: float = 10.0,
+        psi_optimizer: str = "SGD",
+        dkp_head: str = "linear",
+        label_smooth: float = 0.0,
+        mlp_loss: str = "ce",
+        pcn_init_std: float = 0.0,
+        pcn_activation: str = "relu",
+        center_weights: bool = False,
+        pcn_optimizer: str = "ADAMW",
+        dkp_align_psi: bool = False,
+        pcn_psi_decay: float | None = None,
+        dkp_cross_entropy: bool = False,
+        pcn_residual: bool = False,
+        mlp_residual: bool = False,
     ):
         torch.manual_seed(seed)
         if model_type not in ("pcn", "mlp"):
             raise ValueError(f"model_type must be 'pcn' or 'mlp', got {model_type!r}")
         if memory not in ("cache", "ngram"):
             raise ValueError(f"memory must be 'cache' or 'ngram', got {memory!r}")
-        if model_type == "pcn" and DEVICE != "cuda":
-            raise RuntimeError("model_type='pcn' needs a CUDA device")
+        if pcn_class not in ("full", "dkp"):
+            raise ValueError(f"pcn_class must be 'full' or 'dkp', got {pcn_class!r}")
+        if pcn_residual and pcn_class != "full":
+            raise ValueError("--pcn-residual needs --pcn-class full (DKPPCN has no residual connections)")
+        self.pcn_residual = pcn_residual
+        self.mlp_residual = mlp_residual
+        if mlp_residual and (freeze_first_layer or freeze_hidden):
+            raise ValueError("--mlp-residual cannot combine with the freeze diagnostics")
         self.model_type = model_type
         self.memory_kind = memory
         self.learn_embeddings = learn_embeddings
@@ -336,6 +381,22 @@ class SphotaLM:
         self.pcn_epc = pcn_epc
         self.pcn_inference_rate = pcn_inference_rate
         self.pcn_feedback_rate = pcn_feedback_rate
+        self.pcn_lmbda = pcn_lmbda
+        self.pcn_train_steps = pcn_train_steps
+        self.pcn_class = pcn_class
+        self.stack_memory = stack_memory
+        # DKPPCN has a squared-error head, so its raw outputs are scored as softmax(scale * out);
+        # the scale is one scalar learned online on the log-loss.
+        self.dkp_scale = dkp_scale
+        # With a cross-entropy output the DKP outputs are logits: no scale is needed or learned.
+        self.dkp_ce = pcn_class == "dkp" and dkp_cross_entropy
+        self.psi_optimizer = psi_optimizer
+        self.dkp_head = dkp_head
+        self.label_smooth = label_smooth
+        self.pcn_activation = pcn_activation
+        self.center_weights = center_weights
+        self.pcn_init_std = pcn_init_std
+        self.mlp_loss = mlp_loss              # "mse": sigmoid outputs fit to (smoothed) one-hot, like the DKP head
         self.vocab_size = vocab_size
         self.embed_dim = embed_dim
         self.trace_decays = trace_decays
@@ -350,6 +411,7 @@ class SphotaLM:
         self.hidden_layers = hidden_layers
         self.latent_dim = latent_dim
         self.lr_halflife = lr_halflife
+        self.nonfinite_tokens = 0             # tokens on which the network's output was NaN/inf
         self.mem = None                       # n-gram memory, built in stream_learn (it needs the stream)
 
         # Gate weights over the features in gate_features (last one is the bias).
@@ -371,33 +433,92 @@ class SphotaLM:
             self.dfa_proj = torch.randn(vocab_size, window * embed_dim, device=DEVICE, generator=gen) / np.sqrt(vocab_size)
 
         net_in_dim = embed_dim * (window + len(trace_decays)) + (embed_dim if pcn_sees_cache else 0)
+        if stack_memory:
+            net_in_dim += vocab_size + 2          # the memory's distribution plus its two confidence numbers
 
         if model_type == "pcn":
-            import pydeepity as pd
-            from pydeepity.layer import Linear, ReLU
+            import deepity as pd                    # the pip package `pydeepity` installs the module `deepity`
+            from deepity.layer import GeLU, Linear, ReLU, Sigmoid, TanH
+            Act = {"relu": ReLU, "gelu": GeLU, "tanh": TanH}[pcn_activation]
 
-            layers = [Linear(net_in_dim, latent_dim), ReLU()]
+            layers = [Linear(net_in_dim, latent_dim), Act()]
             for _ in range(hidden_layers - 1):
-                layers += [Linear(latent_dim, latent_dim), ReLU()]
+                layers += [Linear(latent_dim, latent_dim), Act()]
             layers.append(Linear(latent_dim, vocab_size))
-            self.pcn = pd.FullPCN(*layers, batch_size=1, device="cuda")
-            self.pcn.configure(
-                learning_rate=learning_rate,
-                inference_rate=pcn_inference_rate,
-                feedback_rate=pcn_feedback_rate,
-                lmbda=0.0,
-                optimizer="ADAMW",
-                use_epc=pcn_epc,
-                use_cross_entropy=True,
-                seed=seed,
-            )
+            if pcn_class == "dkp" and dkp_head == "sigmoid":
+                layers.append(Sigmoid())
+            if pcn_class == "dkp":
+                # Direct Kolen-Pollack: learned feedback weights send the output error straight to
+                # every hidden layer, so one settling step already trains all of them.
+                self.pcn = pd.DKPPCN(*layers, batch_size=1, device=DEVICE)
+                extra = {}
+                if pcn_psi_decay is not None:
+                    # Under SGD, lmbda decays W only; Kolen-Pollack needs the same decay on Psi.
+                    import inspect
+                    if "psi_decay" not in inspect.signature(self.pcn.configure).parameters:
+                        raise SystemExit("--pcn-psi-decay needs a pydeepity release with "
+                                         "DKPPCN.configure(psi_decay=...) (newer than 0.1.0a8)")
+                    extra["psi_decay"] = pcn_psi_decay
+                if dkp_cross_entropy:
+                    # Output error softmax(out) - target, carried by Psi to the hidden layers.
+                    import inspect
+                    if "use_cross_entropy" not in inspect.signature(self.pcn.configure).parameters:
+                        raise SystemExit("--dkp-cross-entropy needs a pydeepity release with "
+                                         "DKPPCN.configure(use_cross_entropy=...) (newer than 0.1.0a8)")
+                    extra["use_cross_entropy"] = True
+                self.pcn.configure(
+                    learning_rate=learning_rate,
+                    inference_rate=pcn_inference_rate,
+                    feedback_rate=pcn_feedback_rate,
+                    lmbda=pcn_lmbda,
+                    optimizer=pcn_optimizer,
+                    psi_optimizer=psi_optimizer,
+                    center_weights=center_weights,
+                    **extra,
+                )
+            else:
+                self.pcn = pd.FullPCN(*layers, batch_size=1, device=DEVICE)
+                self.pcn.configure(
+                    learning_rate=learning_rate,
+                    inference_rate=pcn_inference_rate,
+                    feedback_rate=pcn_feedback_rate,
+                    lmbda=pcn_lmbda,
+                    optimizer=pcn_optimizer,
+                    psi_optimizer=psi_optimizer,
+                    center_weights=center_weights,
+                    use_epc=pcn_epc,
+                    use_cross_entropy=True,
+                    use_residual_connections=pcn_residual,
+                    seed=seed,
+                )
+            if pcn_init_std > 0:
+                # Deepity's default init (sd ~0.08 here) lets settling pull each ReLU unit's mean
+                # incoming weight negative until the unit dies; a smaller init avoids that.
+                self.pcn.randomize_weights(seed, f"normal(0,{pcn_init_std})")
+            elif pcn_class == "dkp":
+                # DKPPCN.configure takes no seed; re-draw with each layer's own init so --seed applies.
+                self.pcn.randomize_weights(seed, "normal")
+            if pcn_class == "dkp" and dkp_align_psi:
+                # Start the output layer as the transpose of its feedback weights, so the error sent
+                # to the last hidden layer is the true gradient direction at token 0.
+                out = self._dkp_output_layer()
+                out.set_weights(np.ascontiguousarray(out.psi.T))
         else:
             layers = [nn.Linear(net_in_dim, latent_dim), nn.ReLU()]
             for _ in range(hidden_layers - 1):
                 layers += [nn.Linear(latent_dim, latent_dim), nn.ReLU()]
             layers.append(nn.Linear(latent_dim, vocab_size))
-            self.mlp = nn.Sequential(*layers).to(DEVICE)
-            self.net_opt = torch.optim.Adam(self.mlp.parameters(), lr=learning_rate)
+            self.mlp = (ResidualMLP(layers) if mlp_residual else nn.Sequential(*layers)).to(DEVICE)
+            if freeze_first_layer:
+                # Diagnostic: emulates a PCN whose first layer never receives an error signal.
+                for prm in self.mlp[0].parameters():
+                    prm.requires_grad_(False)
+            if freeze_hidden:
+                # Diagnostic: only the readout trains (what a PCN with too few settling steps does).
+                for mod in self.mlp[:-1]:
+                    for prm in mod.parameters():
+                        prm.requires_grad_(False)
+            self.net_opt = torch.optim.Adam([q for q in self.mlp.parameters() if q.requires_grad], lr=learning_rate)
 
         if memory == "cache":
             ctx_dim = embed_dim * (1 + len(trace_decays))
@@ -441,6 +562,196 @@ class SphotaLM:
                              min(float(np.log1p(self.mem.last_total) / np.log1p(1000.0)), 1.0)], device=DEVICE)
         return dist, torch.argmax(dist), info
 
+    def _dkp_output_layer(self):
+        """The DKP layer that holds the readout weights (hidden -> vocab) and their feedback Psi."""
+        return [l for l in self.pcn.layers if l.weights.size][-1]
+
+    def psi_alignment(self) -> float:
+        """cos(Psi, W^T) on the output layer: +1 = the feedback is the exact gradient direction."""
+        out = self._dkp_output_layer()
+        a, b = out.psi, out.weights.T
+        return float((a * b).sum() / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-30))
+
+    def _forward(self, seq: np.ndarray, i: int, net_traces: list, cache_traces: list,
+                 count_nonfinite: bool = True) -> SimpleNamespace:
+        """Both experts' predictions for seq[i] from the tokens before it, and the gate's mixing
+        weight. Nothing is learned here; stream_learn and generate both call it."""
+        # Memory expert
+        context = cache_prev = None
+        if self.memory_kind == "cache":
+            cache_prev = self.cache_table[int(seq[i - 1])].unsqueeze(0)
+            context = torch.cat([cache_prev, *cache_traces], dim=1)
+        mem_dist, mem_pred, mem_info = self._memory_vote(i, context)
+        p_cache = (1.0 - self.cache_eps) * mem_dist + self.cache_eps / self.vocab_size
+
+        # Network input: the last `window` embeddings (newest first) plus traces. Only the
+        # window rows of a learned table carry a gradient; traces are constants.
+        win_idx = torch.tensor([int(seq[max(i - 1 - j, 0)]) for j in range(self.window)], device=DEVICE)
+        window_emb = self.embedding.weight[win_idx] if self.learn_embeddings else self.cache_table[win_idx]
+        net_prev_val = window_emb[0].detach().clone().unsqueeze(0)
+        net_input = torch.cat([window_emb.reshape(1, -1), *net_traces], dim=1)
+        if self.pcn_sees_cache:
+            net_input = torch.cat([net_input, self.cache_table[mem_pred].unsqueeze(0)], dim=1)
+        if self.stack_memory:
+            net_input = torch.cat([net_input, mem_dist.unsqueeze(0), mem_info.unsqueeze(0)], dim=1)
+
+        logits = out_t = x_np = None
+        if self.model_type == "mlp":
+            logits = self.mlp(net_input)
+            if self.mlp_loss == "mse":
+                out_t = torch.sigmoid(logits).detach()
+                p_pcn = F.softmax(self.dkp_scale * out_t, dim=1).squeeze(0)
+            else:
+                p_pcn = F.softmax(logits.detach(), dim=1).squeeze(0)
+        else:
+            # 0 settling steps = plain feed-forward readout
+            x_np = net_input.detach().cpu().numpy().astype(np.float32)
+            logits_np = self.pcn.predict(x_np, inference_steps=0).reshape(1, -1).astype(np.float32)
+            out_t = torch.from_numpy(logits_np).to(DEVICE)
+            if self.pcn_class == "dkp" and not self.dkp_ce:
+                p_pcn = F.softmax(self.dkp_scale * out_t, dim=1).squeeze(0)
+            else:
+                p_pcn = F.softmax(out_t, dim=1).squeeze(0)
+
+        # A diverged network (NaN/inf outputs) must not poison the mixture or the gate: fall back
+        # to a uniform guess for this token and count it.
+        if not bool(torch.isfinite(p_pcn).all()):
+            p_pcn = torch.full_like(p_pcn, 1.0 / self.vocab_size)
+            if count_nonfinite:
+                self.nonfinite_tokens += 1
+
+        # Routers: per-token lam from memory/network confidence
+        feats = self.gate_features(mem_dist, p_pcn, mem_info, mem_pred)
+        return SimpleNamespace(
+            context=context, cache_prev=cache_prev, mem_dist=mem_dist, mem_pred=mem_pred,
+            mem_info=mem_info, p_cache=p_cache, win_idx=win_idx, net_prev_val=net_prev_val,
+            x_np=x_np, logits=logits, out_t=out_t, p_pcn=p_pcn, feats=feats,
+            lam_route=1.0 - feats[0], lam_gate=torch.sigmoid(self.gate_w @ feats))
+
+    @torch.no_grad()
+    def generate(self, prompt: np.ndarray, n_tokens: int, temperature: float = 1.0,
+                 source: str = "adaptive", seed: int = 0) -> np.ndarray:
+        """Sample n_tokens after `prompt` with everything frozen (no learning while writing).
+
+        source: "adaptive" samples the gated mixture of network and n-gram, "net" the network
+        alone, "ngram" the n-gram alone. Call after stream_learn, which builds the n-gram.
+        """
+        if self.memory_kind != "ngram" or self.mem is None:
+            raise ValueError("generate needs the n-gram memory, built by stream_learn")
+        if len(prompt) < 1:
+            raise ValueError("generate needs a prompt of at least one token")
+        rng = np.random.default_rng(seed)
+        L = len(prompt)
+        seq = np.concatenate([np.asarray(prompt), np.zeros(n_tokens, dtype=np.asarray(prompt).dtype)])
+        table = self.embedding.weight if self.learn_embeddings else self.cache_table
+
+        # Rebuild the leaky traces as stream_learn has them before predicting seq[L]:
+        # they summarise every token before seq[L - 1].
+        net_traces = [torch.zeros(1, self.embed_dim, device=DEVICE) for _ in self.trace_decays]
+        for j in range(1, L):
+            prev = table[int(seq[j - 1])].unsqueeze(0)
+            net_traces = [d * t + (1.0 - d) * prev for d, t in zip(self.trace_decays, net_traces)]
+
+        saved_stream = self.mem.stream
+        self.mem.stream = seq                        # the n-gram reads its context from this array
+        try:
+            for i in range(L, L + n_tokens):
+                fw = self._forward(seq, i, net_traces, [], count_nonfinite=False)
+                if source == "net":
+                    p = fw.p_pcn
+                elif source == "ngram":
+                    p = fw.p_cache
+                else:
+                    p = fw.lam_gate * fw.p_pcn + (1.0 - fw.lam_gate) * fw.p_cache
+                p = p.double().cpu().numpy().clip(1e-300, None)
+                if temperature != 1.0:
+                    p = np.exp(np.log(p) / temperature - np.log(p).max() / temperature)
+                seq[i] = rng.choice(self.vocab_size, p=p / p.sum())
+                net_traces = [d * t + (1.0 - d) * fw.net_prev_val for d, t in zip(self.trace_decays, net_traces)]
+        finally:
+            self.mem.stream = saved_stream
+        return seq[L:]
+
+    # ------------------------------------------------------------------
+    # Save / load
+    # ------------------------------------------------------------------
+    # A saved model is a directory:
+    #   sphota.json      constructor arguments, vocabulary, tokens trained, the last stream tokens
+    #   net.safetensors  the Deepity network (PCN runs): a training checkpoint when the installed
+    #                    pydeepity has save_checkpoint (weights + optimizer state), else plain weights
+    #   state.pt         everything else: embeddings and their optimizer, gate, DKP scale, the DFA
+    #                    projection, the MLP (control runs) and the n-gram counts
+
+    def save(self, path: str, config: dict, decode_map: dict[int, str], tokens_trained: int,
+             tail: np.ndarray) -> None:
+        os.makedirs(path, exist_ok=True)
+        net_file = os.path.join(path, "net.safetensors")
+        if self.model_type == "pcn":
+            if hasattr(self.pcn, "save_checkpoint"):
+                self.pcn.save_checkpoint(net_file, {"tokens_trained": tokens_trained})
+            else:
+                self.pcn.save(net_file)
+        state = {
+            "embedding": self.embedding.weight.detach().cpu(),
+            "cache_table": self.cache_table.cpu(),
+            "gate_w": self.gate_w.cpu(),
+            "dkp_scale": self.dkp_scale,
+            "nonfinite_tokens": self.nonfinite_tokens,
+            "embed_opt": self.embed_opt.state_dict() if self.learn_embeddings else None,
+            "dfa_proj": self.dfa_proj.cpu() if hasattr(self, "dfa_proj") else None,
+            "mlp": self.mlp.state_dict() if self.model_type == "mlp" else None,
+            "net_opt": self.net_opt.state_dict() if self.model_type == "mlp" else None,
+            "mem": None if self.mem is None else {k: v for k, v in vars(self.mem).items() if k != "stream"},
+        }
+        torch.save(state, os.path.join(path, "state.pt"))
+        meta = {
+            "format": 1,
+            "config": config,
+            "decode_map": {str(k): v for k, v in decode_map.items()},
+            "tokens_trained": tokens_trained,
+            "tail": [int(t) for t in tail],
+            "net_kind": "checkpoint" if self.model_type == "pcn" and hasattr(self.pcn, "save_checkpoint")
+                        else "weights",
+        }
+        with open(os.path.join(path, "sphota.json"), "w") as f:
+            json.dump(meta, f, indent=1)
+
+    @classmethod
+    def load(cls, path: str) -> tuple["SphotaLM", dict]:
+        """Rebuild a saved model. Returns (model, meta); meta["decode_map"] has int keys."""
+        with open(os.path.join(path, "sphota.json")) as f:
+            meta = json.load(f)
+        meta["decode_map"] = {int(k): v for k, v in meta["decode_map"].items()}
+        cfg = dict(meta["config"])
+        cfg["trace_decays"] = tuple(cfg["trace_decays"])
+        model = cls(**cfg)
+        if model.model_type == "pcn":
+            net_file = os.path.join(path, "net.safetensors")
+            if meta["net_kind"] == "checkpoint":
+                model.pcn.load_checkpoint(net_file)
+            else:
+                model.pcn.load(net_file)
+        state = torch.load(os.path.join(path, "state.pt"), map_location=DEVICE, weights_only=False)
+        with torch.no_grad():
+            model.embedding.weight.copy_(state["embedding"])
+        model.cache_table = state["cache_table"].to(DEVICE)
+        model.gate_w = state["gate_w"].to(DEVICE)
+        model.dkp_scale = state["dkp_scale"]
+        model.nonfinite_tokens = state["nonfinite_tokens"]
+        if state["embed_opt"] is not None:
+            model.embed_opt.load_state_dict(state["embed_opt"])
+        if state["dfa_proj"] is not None:
+            model.dfa_proj = state["dfa_proj"].to(DEVICE)
+        if state["mlp"] is not None:
+            model.mlp.load_state_dict(state["mlp"])
+            model.net_opt.load_state_dict(state["net_opt"])
+        if state["mem"] is not None:
+            kind = InterpNgram if model.ngram_rows_bits == 0 else HashedInterpNgram
+            model.mem = kind.__new__(kind)
+            vars(model.mem).update(state["mem"])
+            model.mem.stream = np.zeros(0, dtype=np.int32)    # generate() swaps its own sequence in
+        return model, meta
+
     def stream_learn(self, stream: np.ndarray, decode_map: dict[int, str],
                      live_lam: float = 0.5, log_every: int = 10000,
                      verbose: bool = True) -> StreamMetrics:
@@ -458,7 +769,7 @@ class SphotaLM:
                   f"lr={self.lr} | embed_lr={self.embed_lr} | lr_halflife={self.lr_halflife or 'off'} | "
                   f"pcn_sees_cache={self.pcn_sees_cache}\n"
                   f"       pcn_epc={self.pcn_epc} | pcn_inference_rate={self.pcn_inference_rate} | "
-                  f"pcn_feedback_rate={self.pcn_feedback_rate} | device={DEVICE}")
+                  f"pcn_feedback_rate={self.pcn_feedback_rate} | pcn_lmbda={self.pcn_lmbda} | pcn_train_steps={self.pcn_train_steps} | pcn_class={self.pcn_class} | psi_opt={self.psi_optimizer} | head={self.dkp_head} | smooth={self.label_smooth} | stack_memory={self.stack_memory} | act={self.pcn_activation} | center={self.center_weights} | init_std={self.pcn_init_std} | dkp_ce={self.dkp_ce} | residual={self.pcn_residual or self.mlp_residual} | device={DEVICE}")
 
         char_len = np.array([len(decode_map[t]) for t in range(self.vocab_size)], dtype=np.int64)
         mem_label = "cache" if self.memory_kind == "cache" else "ngram"
@@ -474,36 +785,12 @@ class SphotaLM:
             prev_token = int(stream[i - 1])
             current_token = int(stream[i])
 
-            # Memory expert
-            context = None
-            if self.memory_kind == "cache":
-                cache_prev = self.cache_table[prev_token].unsqueeze(0)
-                context = torch.cat([cache_prev, *cache_traces], dim=1)
-            mem_dist, mem_pred, mem_info = self._memory_vote(i, context)
-            p_cache = (1.0 - self.cache_eps) * mem_dist + self.cache_eps / self.vocab_size
-
-            # Network input: the last `window` embeddings (newest first) plus traces. Only the
-            # window rows of a learned table carry a gradient; traces are constants.
-            win_idx = torch.tensor([int(stream[max(i - 1 - j, 0)]) for j in range(self.window)], device=DEVICE)
-            window_emb = self.embedding.weight[win_idx] if self.learn_embeddings else self.cache_table[win_idx]
-            net_prev_val = window_emb[0].detach().clone().unsqueeze(0)
-            net_input = torch.cat([window_emb.reshape(1, -1), *net_traces], dim=1)
-            if self.pcn_sees_cache:
-                net_input = torch.cat([net_input, self.cache_table[mem_pred].unsqueeze(0)], dim=1)
-
-            if self.model_type == "mlp":
-                logits = self.mlp(net_input)
-                p_pcn = F.softmax(logits.detach(), dim=1).squeeze(0)
-            else:
-                # 0 settling steps = plain feed-forward readout
-                x_np = net_input.detach().cpu().numpy().astype(np.float32)
-                logits_np = self.pcn.predict(x_np, inference_steps=0).reshape(1, -1).astype(np.float32)
-                p_pcn = F.softmax(torch.from_numpy(logits_np).to(DEVICE), dim=1).squeeze(0)
-
-            # Routers: per-token lam from memory/network confidence
-            feats = self.gate_features(mem_dist, p_pcn, mem_info, mem_pred)
-            lam_route = 1.0 - feats[0]
-            lam_gate = torch.sigmoid(self.gate_w @ feats)
+            fw = self._forward(stream, i, net_traces, cache_traces)
+            context, cache_prev = fw.context, fw.cache_prev
+            mem_dist, mem_pred, mem_info, p_cache = fw.mem_dist, fw.mem_pred, fw.mem_info, fw.p_cache
+            win_idx, net_prev_val, x_np = fw.win_idx, fw.net_prev_val, fw.x_np
+            logits, out_t, p_pcn = fw.logits, fw.out_t, fw.p_pcn
+            feats, lam_route, lam_gate = fw.feats, fw.lam_route, fw.lam_gate
 
             # Mixtures, gathered in one device->CPU transfer
             lams = [*LAM_GRID, lam_route, lam_gate]
@@ -542,14 +829,26 @@ class SphotaLM:
                 self.net_opt.zero_grad()
                 if self.learn_embeddings:
                     self.embed_opt.zero_grad()
-                F.cross_entropy(logits, target).backward()
+                if self.mlp_loss == "mse":
+                    tgt = torch.full((1, self.vocab_size), self.label_smooth / self.vocab_size, device=DEVICE)
+                    tgt[0, current_token] = 1.0 - self.label_smooth + self.label_smooth / self.vocab_size
+                    (0.5 * (torch.sigmoid(logits) - tgt).pow(2).sum()).backward()
+                    o = out_t.squeeze(0)
+                    grad_s = -(o[current_token] - (p_pcn * o).sum()).item()
+                    self.dkp_scale = float(np.clip(self.dkp_scale - 0.05 * grad_s, 1.0, 200.0))
+                else:
+                    F.cross_entropy(logits, target).backward()
                 self.net_opt.step()
                 if self.learn_embeddings:
                     self.embed_opt.step()
             else:
-                one_hot[:] = 0.0
-                one_hot[0, current_token] = 1.0
-                self.pcn.train_step(x_np, one_hot, inference_steps=1)
+                one_hot[:] = self.label_smooth / self.vocab_size
+                one_hot[0, current_token] = 1.0 - self.label_smooth + self.label_smooth / self.vocab_size
+                self.pcn.train_step(x_np, one_hot, inference_steps=self.pcn_train_steps)
+                if self.pcn_class == "dkp" and not self.dkp_ce:
+                    o = out_t.squeeze(0)                            # d(-log p_true)/d(scale) = -(o_true - E_p[o])
+                    grad_s = -(o[current_token] - (p_pcn * o).sum()).item()
+                    self.dkp_scale = float(np.clip(self.dkp_scale - 0.05 * grad_s, 1.0, 200.0))
                 if self.learn_embeddings:
                     err = p_pcn.clone()
                     err[current_token] -= 1.0                       # softmax - onehot
@@ -584,9 +883,22 @@ class SphotaLM:
                     guess = decode_map.get(preds[f"mix{live_lam}"], "?")
                     actual = decode_map.get(current_token, "?")
                     print(f"{metrics.log_line(i, live_lam, tps)} | guess {guess!r} | actual {actual!r}")
+                    if self.model_type == "pcn" and self.pcn_class == "dkp":
+                        out = self._dkp_output_layer()
+                        print(f"  [psi] cos(Psi, W^T) {self.psi_alignment():+.3f} | "
+                              f"|Psi| {np.linalg.norm(out.psi):.2f} | |W| {np.linalg.norm(out.weights):.2f}")
+                        # every layer, input side first: |W| / |Psi| / max |belief| (L0's beliefs are the input)
+                        per = []
+                        for k, l in enumerate(self.pcn.layers[:-1]):   # the last is the output state, no W
+                            w = np.linalg.norm(l.weights) if l.weights.size else 0.0
+                            per.append(f"L{k} {w:.2f}/{np.linalg.norm(l.psi):.2f}/{np.abs(l.beliefs).max():.1f}")
+                        print("  [layers] |W|/|Psi|/max|z|: " + " | ".join(per))
 
         if verbose:
             print(metrics.summary())
+            if self.nonfinite_tokens:
+                print(f"[Warn] the network's output was non-finite on {self.nonfinite_tokens} tokens "
+                      f"(replaced by a uniform guess); it has probably diverged")
         return metrics
 
 
@@ -613,13 +925,57 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--top-k", type=int, default=5, help="cosine cache only")
     ap.add_argument("--trace-decays", type=str, default="0.5,0.9", help="comma list; empty for none")
     ap.add_argument("--model-type", choices=["pcn", "mlp"], default="pcn",
-                    help="pcn = pydeepity FullPCN; mlp = same-shape PyTorch MLP trained online with Adam")
+                    help="pcn = deepity FullPCN; mlp = same-shape PyTorch MLP trained online with Adam")
     ap.add_argument("--pcn-epc", action="store_true",
                     help="error-based PC: each settling step is a full forward+backward sweep (diagnostic; "
                          "not layer-local, so it is not the DKP O(1)-depth setting)")
     ap.add_argument("--pcn-inference-rate", type=float, default=0.1, help="PCN settling rate")
     ap.add_argument("--pcn-feedback-rate", type=float, default=1e-4,
                     help="PCN direct-feedback (Psi) rate; 0 disables the direct-feedback term")
+    ap.add_argument("--pcn-lmbda", type=float, default=0.0,
+                    help="PCN weight decay; with feedback on it also applies W*=(1-lmbda) every step to bound the "
+                         "direct-feedback drift (Deepity default 1e-2 is far too strong per token; try 1e-5)")
+    ap.add_argument("--pcn-class", choices=["full", "dkp"], default="full",
+                    help="full = FullPCN (cross-entropy head, one-hop error messages); dkp = DKPPCN "
+                         "(direct Kolen-Pollack feedback, squared-error head)")
+    ap.add_argument("--psi-optimizer", default="SGD", choices=["SGD", "ADAMW"],
+                    help="optimizer of the direct-feedback weights Psi; with SGD at small rates Psi barely moves "
+                         "(plain feedback alignment), ADAMW makes it Kolen-Pollack-like")
+    ap.add_argument("--dkp-head", choices=["linear", "sigmoid"], default="linear",
+                    help="dkp only: squared-error output layer, bare linear or followed by a sigmoid")
+    ap.add_argument("--label-smooth", type=float, default=0.0,
+                    help="smooth the one-hot targets of the PCN (0 = exact one-hot)")
+    ap.add_argument("--pcn-init-std", type=float, default=0.0,
+                    help="re-draw the PCN weights from normal(0, std); 0 keeps Deepity's default init")
+    ap.add_argument("--pcn-activation", choices=["relu", "gelu", "tanh"], default="relu",
+                    help="hidden activation of the PCN")
+    ap.add_argument("--center-weights", action="store_true",
+                    help="PCN: re-center each layer's weight rows after every update (pydeepity >= 0.1.0a8)")
+    ap.add_argument("--pcn-optimizer", choices=["ADAMW", "SGD"], default="ADAMW",
+                    help="optimizer for the PCN's forward weights")
+    ap.add_argument("--pcn-psi-decay", type=float, default=None,
+                    help="DKP: decay on the feedback weights Psi (SGD: Psi *= 1 - decay each step); "
+                         "needs a pydeepity newer than 0.1.0a8")
+    ap.add_argument("--dkp-cross-entropy", action="store_true",
+                    help="DKP: softmax cross-entropy output (error softmax(out) - target); "
+                         "needs a pydeepity newer than 0.1.0a8")
+    ap.add_argument("--pcn-residual", action="store_true",
+                    help="FullPCN (DKP feedback + extras): skip connection on every middle hidden layer")
+    ap.add_argument("--mlp-residual", action="store_true",
+                    help="mlp control: skip connection on every middle hidden layer (like --pcn-residual)")
+    ap.add_argument("--dkp-align-psi", action="store_true",
+                    help="DKP: start the output weights as the transpose of their feedback weights")
+    ap.add_argument("--mlp-loss", choices=["ce", "mse"], default="ce",
+                    help="mlp control: mse = sigmoid outputs fit to one-hot targets (the DKP head's objective)")
+    ap.add_argument("--stack-memory", action="store_true",
+                    help="feed the memory's distribution and confidence into the network so it learns corrections")
+    ap.add_argument("--pcn-train-steps", type=int, default=1,
+                    help="PCN settling steps per training token; errors travel one layer per step, so a network "
+                         "with H hidden layers needs at least H for its first layer to see any error")
+    ap.add_argument("--freeze-hidden", action="store_true",
+                    help="mlp diagnostic: every hidden Linear stays at its random init; only the readout trains")
+    ap.add_argument("--freeze-first-layer", action="store_true",
+                    help="mlp diagnostic: first Linear never trains (emulates a PCN whose first layer gets no error)")
     ap.add_argument("--lr", type=float, default=3.3e-5, help="network learning rate")
     ap.add_argument("--lr-halflife", type=int, default=0,
                     help="inverse-time decay lr/(1+t/halflife) for the network and embeddings (0 = constant)")
@@ -634,45 +990,110 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--pcn-sees-cache", action="store_true",
                     help="also feed the memory's guess into the network (default off, keeps the two independent)")
     ap.add_argument("--log-every", type=int, default=10000)
+    ap.add_argument("--generate", type=int, default=0,
+                    help="after training, write this many tokens (frozen model; needs --memory ngram)")
+    ap.add_argument("--prompt", default="",
+                    help="text to continue (default: the last 64 tokens of the training stream)")
+    ap.add_argument("--temperature", type=float, default=0.8, help="sampling temperature for --generate")
+    ap.add_argument("--gen-sources", default="adaptive,net,ngram",
+                    help="comma list of what to sample from: adaptive (gated mix), net, ngram")
+    ap.add_argument("--save", default="", help="after training, save the model to this directory")
+    ap.add_argument("--load", default="",
+                    help="load a saved model directory instead of training (model flags are taken from it); "
+                         "use with --generate")
     return ap.parse_args()
+
+
+def encode_prompt(text: str, decode_map: dict[int, str]) -> np.ndarray:
+    """Greedy longest-match encoding with the stream's own token strings (exact for chars)."""
+    lookup = {s: t for t, s in decode_map.items() if s}
+    longest = max(len(s) for s in lookup)
+    ids, k = [], 0
+    while k < len(text):
+        for n in range(min(longest, len(text) - k), 0, -1):
+            if text[k:k + n] in lookup:
+                ids.append(lookup[text[k:k + n]])
+                k += n
+                break
+        else:
+            raise SystemExit(f"--prompt: {text[k]!r} is not in the vocabulary")
+    return np.array(ids, dtype=np.int32)
 
 
 if __name__ == "__main__":
     args = parse_args()
 
-    text = load_text(args.data)
-    if args.tokenizer == "bpe":
-        stream, vocab_size, decode_map = bpe_stream(text, args.bpe_vocab)
-    elif args.tokenizer == "byte":
-        stream, vocab_size, decode_map = byte_stream(text)
+    if args.load:
+        model, meta = SphotaLM.load(args.load)
+        decode_map = meta["decode_map"]
+        print(f"[Load] {args.load}: {meta['tokens_trained']} tokens trained | "
+              f"model={model.model_type} pcn_class={model.pcn_class} layers={model.hidden_layers}x{model.latent_dim}")
+        stream = np.array(meta["tail"], dtype=np.int32)       # default prompt source
     else:
-        stream, vocab_size, decode_map = char_stream(text)
+        text = load_text(args.data)
+        if args.tokenizer == "bpe":
+            stream, vocab_size, decode_map = bpe_stream(text, args.bpe_vocab)
+        elif args.tokenizer == "byte":
+            stream, vocab_size, decode_map = byte_stream(text)
+        else:
+            stream, vocab_size, decode_map = char_stream(text)
 
-    stream = stream[args.start: args.start + args.tokens if args.tokens > 0 else None]
+        stream = stream[args.start: args.start + args.tokens if args.tokens > 0 else None]
 
-    model = SphotaLM(
-        vocab_size=vocab_size,
-        latent_dim=args.latent_dim,
-        trace_decays=tuple(float(d) for d in args.trace_decays.split(",") if d.strip()),
-        top_k=args.top_k,
-        learning_rate=args.lr,
-        pcn_sees_cache=args.pcn_sees_cache,
-        cache_size=len(stream),
-        gate_lr=args.gate_lr,
-        cache_temp=args.cache_temp,
-        cache_eps=args.cache_eps,
-        seed=args.seed,
-        model_type=args.model_type,
-        learn_embeddings=not args.freeze_embeddings,
-        embed_lr=args.embed_lr,
-        pcn_epc=args.pcn_epc,
-        pcn_inference_rate=args.pcn_inference_rate,
-        pcn_feedback_rate=args.pcn_feedback_rate,
-        memory=args.memory,
-        ngram_order=args.ngram_order,
-        ngram_rows_bits=args.ngram_rows_bits,
-        window=args.window,
-        hidden_layers=args.hidden_layers,
-        lr_halflife=args.lr_halflife,
-    )
-    model.stream_learn(stream, decode_map, live_lam=args.lam, log_every=args.log_every)
+        config = dict(
+            vocab_size=vocab_size,
+            latent_dim=args.latent_dim,
+            trace_decays=tuple(float(d) for d in args.trace_decays.split(",") if d.strip()),
+            top_k=args.top_k,
+            learning_rate=args.lr,
+            pcn_sees_cache=args.pcn_sees_cache,
+            cache_size=len(stream),
+            gate_lr=args.gate_lr,
+            cache_temp=args.cache_temp,
+            cache_eps=args.cache_eps,
+            seed=args.seed,
+            model_type=args.model_type,
+            learn_embeddings=not args.freeze_embeddings,
+            embed_lr=args.embed_lr,
+            pcn_epc=args.pcn_epc,
+            pcn_inference_rate=args.pcn_inference_rate,
+            pcn_feedback_rate=args.pcn_feedback_rate,
+            memory=args.memory,
+            ngram_order=args.ngram_order,
+            ngram_rows_bits=args.ngram_rows_bits,
+            window=args.window,
+            hidden_layers=args.hidden_layers,
+            lr_halflife=args.lr_halflife,
+            pcn_lmbda=args.pcn_lmbda,
+            pcn_train_steps=args.pcn_train_steps,
+            freeze_first_layer=args.freeze_first_layer,
+            freeze_hidden=args.freeze_hidden,
+            pcn_class=args.pcn_class,
+            stack_memory=args.stack_memory,
+            psi_optimizer=args.psi_optimizer,
+            dkp_head=args.dkp_head,
+            label_smooth=args.label_smooth,
+            mlp_loss=args.mlp_loss,
+            pcn_init_std=args.pcn_init_std,
+            pcn_activation=args.pcn_activation,
+            center_weights=args.center_weights,
+            pcn_optimizer=args.pcn_optimizer,
+            dkp_align_psi=args.dkp_align_psi,
+            pcn_psi_decay=args.pcn_psi_decay,
+            dkp_cross_entropy=args.dkp_cross_entropy,
+            pcn_residual=args.pcn_residual,
+            mlp_residual=args.mlp_residual,
+        )
+        model = SphotaLM(**config)
+        model.stream_learn(stream, decode_map, live_lam=args.lam, log_every=args.log_every)
+        if args.save:
+            model.save(args.save, config, decode_map, len(stream), stream[-64:])
+            print(f"[Save] model written to {args.save}")
+
+    if args.generate > 0:
+        prompt = encode_prompt(args.prompt, decode_map) if args.prompt else stream[-64:]
+        print(f"\n[Generate] {args.generate} tokens at temperature {args.temperature}; "
+              f"prompt: {''.join(decode_map[int(t)] for t in prompt)!r}")
+        for src in [x.strip() for x in args.gen_sources.split(",") if x.strip()]:
+            out = model.generate(prompt, args.generate, args.temperature, src, seed=args.seed)
+            print(f"\n--- {src} ---\n{''.join(decode_map[int(t)] for t in out)}")
