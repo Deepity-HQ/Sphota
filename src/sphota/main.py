@@ -359,6 +359,7 @@ class SphotaLM:
         dkp_cross_entropy: bool = False,
         pcn_residual: bool = False,
         mlp_residual: bool = False,
+        pcn_mupc: bool = False,
     ):
         torch.manual_seed(seed)
         if model_type not in ("pcn", "mlp"):
@@ -371,6 +372,9 @@ class SphotaLM:
             raise ValueError("--pcn-residual needs --pcn-class full (DKPPCN has no residual connections)")
         self.pcn_residual = pcn_residual
         self.mlp_residual = mlp_residual
+        self.pcn_mupc = pcn_mupc
+        if pcn_mupc and (pcn_class != "full" or pcn_init_std > 0):
+            raise ValueError("--pcn-mupc needs --pcn-class full and no --pcn-init-std (muPC sets its own init)")
         if mlp_residual and (freeze_first_layer or freeze_hidden):
             raise ValueError("--mlp-residual cannot combine with the freeze diagnostics")
         self.model_type = model_type
@@ -489,6 +493,7 @@ class SphotaLM:
                     use_epc=pcn_epc,
                     use_cross_entropy=True,
                     use_residual_connections=pcn_residual,
+                    use_mu_pc_scaling=pcn_mupc,
                     seed=seed,
                 )
             if pcn_init_std > 0:
@@ -769,7 +774,7 @@ class SphotaLM:
                   f"lr={self.lr} | embed_lr={self.embed_lr} | lr_halflife={self.lr_halflife or 'off'} | "
                   f"pcn_sees_cache={self.pcn_sees_cache}\n"
                   f"       pcn_epc={self.pcn_epc} | pcn_inference_rate={self.pcn_inference_rate} | "
-                  f"pcn_feedback_rate={self.pcn_feedback_rate} | pcn_lmbda={self.pcn_lmbda} | pcn_train_steps={self.pcn_train_steps} | pcn_class={self.pcn_class} | psi_opt={self.psi_optimizer} | head={self.dkp_head} | smooth={self.label_smooth} | stack_memory={self.stack_memory} | act={self.pcn_activation} | center={self.center_weights} | init_std={self.pcn_init_std} | dkp_ce={self.dkp_ce} | residual={self.pcn_residual or self.mlp_residual} | device={DEVICE}")
+                  f"pcn_feedback_rate={self.pcn_feedback_rate} | pcn_lmbda={self.pcn_lmbda} | pcn_train_steps={self.pcn_train_steps} | pcn_class={self.pcn_class} | psi_opt={self.psi_optimizer} | head={self.dkp_head} | smooth={self.label_smooth} | stack_memory={self.stack_memory} | act={self.pcn_activation} | center={self.center_weights} | init_std={self.pcn_init_std} | dkp_ce={self.dkp_ce} | residual={self.pcn_residual or self.mlp_residual} | mupc={self.pcn_mupc} | device={DEVICE}")
 
         char_len = np.array([len(decode_map[t]) for t in range(self.vocab_size)], dtype=np.int64)
         mem_label = "cache" if self.memory_kind == "cache" else "ngram"
@@ -963,6 +968,8 @@ def parse_args() -> argparse.Namespace:
                     help="FullPCN (DKP feedback + extras): skip connection on every middle hidden layer")
     ap.add_argument("--mlp-residual", action="store_true",
                     help="mlp control: skip connection on every middle hidden layer (like --pcn-residual)")
+    ap.add_argument("--pcn-mupc", action="store_true",
+                    help="FullPCN: muPC parameterization (per-layer forward scale, unit-variance init)")
     ap.add_argument("--dkp-align-psi", action="store_true",
                     help="DKP: start the output weights as the transpose of their feedback weights")
     ap.add_argument("--mlp-loss", choices=["ce", "mse"], default="ce",
@@ -1083,6 +1090,7 @@ if __name__ == "__main__":
             dkp_cross_entropy=args.dkp_cross_entropy,
             pcn_residual=args.pcn_residual,
             mlp_residual=args.mlp_residual,
+            pcn_mupc=args.pcn_mupc,
         )
         model = SphotaLM(**config)
         model.stream_learn(stream, decode_map, live_lam=args.lam, log_every=args.log_every)
