@@ -30,10 +30,11 @@ def build_dkp(in_dim, args, vocab):
         layers += [Linear(args.width, args.width), TanH()]
     layers.append(Linear(args.width, vocab))
     net = pd.FullPCN(*layers, batch_size=1, device="cpu")
-    net.configure(learning_rate=args.lr, inference_rate=0.1, feedback_rate=args.fl, lmbda=0.0,
+    net.configure(learning_rate=args.lr, inference_rate=args.ir, feedback_rate=args.fl, lmbda=0.0,
                   optimizer="ADAMW", psi_optimizer=args.psi_opt, use_cross_entropy=True,
                   use_residual_connections=True, seed=args.seed,
-                  **({"shared_feedback": True} if args.method == "shared" else {}))
+                  **({"shared_feedback": True} if args.method == "shared" else {}),
+                  **({"feedback_through_optimizer": True} if args.fto else {}))
     net.randomize_weights(args.seed, f"normal(0,{args.init_std})" if args.init_std > 0 else "normal")
     return net
 
@@ -53,6 +54,13 @@ def main() -> None:
     ap.add_argument("--fl", type=float, default=1e-2, help="Deepity feedback rate")
     ap.add_argument("--psi-opt", choices=["SGD", "ADAMW"], default="SGD")
     ap.add_argument("--init-std", type=float, default=0.01, help="Deepity init sd (0 = its default)")
+    ap.add_argument("--schedule", choices=["const", "cosine"], default="const",
+                    help="cosine: learning and feedback rates fall from their start values to "
+                         "--min-frac of them over the time budget")
+    ap.add_argument("--min-frac", type=float, default=0.05)
+    ap.add_argument("--ir", type=float, default=0.1, help="Deepity inference rate")
+    ap.add_argument("--fto", action="store_true", help="Deepity feedback_through_optimizer")
+    ap.add_argument("--steps", type=int, default=1, help="Deepity settling steps when training")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
     torch.set_num_threads(1)
@@ -81,6 +89,10 @@ def main() -> None:
             F.cross_entropy(net(torch.from_numpy(x)), torch.tensor([tgt])).backward()
             opt.step()
 
+        def set_rate(f):
+            for g in opt.param_groups:
+                g["lr"] = args.lr * f
+
         def logits_all():
             with torch.no_grad():
                 return net(torch.from_numpy(ex)).numpy()
@@ -91,7 +103,11 @@ def main() -> None:
         def step(x, tgt):
             y[:] = 0.0
             y[0, tgt] = 1.0
-            net.train_step(x, y, inference_steps=1)
+            net.train_step(x, y, inference_steps=args.steps)
+
+        def set_rate(f):
+            net.set_learning_rate(args.lr * f)
+            net.set_feedback_rate(args.fl * f)
 
         def logits_all():
             return np.stack([net.predict(ex[j: j + 1], inference_steps=0).reshape(-1)
@@ -105,11 +121,14 @@ def main() -> None:
         bpc = float(-logp[np.arange(len(ey)), ey].mean() / math.log(2))
         return acc, bpc
 
-    tag = f"{args.method} depth {args.depth} lr {args.lr}" + (f" fl {args.fl}" if args.method != "bp" else "")
+    tag = f"{args.method} depth {args.depth} {args.schedule} lr {args.lr}" + (f" fl {args.fl}" if args.method != "bp" else "")
     print(f"[Wallclock] {tag} threads={os.environ.get('OMP_NUM_THREADS')} seconds={args.seconds}", flush=True)
     train_time, tokens, i = 0.0, 0, w
     next_eval = args.eval_every
     while train_time < args.seconds:
+        if args.schedule == "cosine":
+            c = 0.5 * (1 + math.cos(math.pi * min(train_time / args.seconds, 1.0)))
+            set_rate(args.min_frac + (1 - args.min_frac) * c)
         t0 = time.perf_counter()
         for _ in range(500):                                       # time in chunks to keep overhead low
             step(x_at(i), int(stream[i]))
