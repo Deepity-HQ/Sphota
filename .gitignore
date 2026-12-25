@@ -19,3 +19,7 @@ venv/
 /logs/*.log
 # Saved models (--save)
 /models/
+
+# Downloaded datasets
+/enwik8
+/enwik8_10M.txt

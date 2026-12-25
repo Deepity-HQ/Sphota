@@ -89,6 +89,32 @@ def load_text(path: str = DATA_PATH) -> str:
         return f.read()
 
 
+ENWIK8_BYTES_PATH = "enwik8"
+
+
+def data_stream(name: str = "shakespeare") -> tuple[np.ndarray, int]:
+    """Token stream and vocab size. shakespeare: characters (vocab 65). enwik8: all 100M raw bytes of
+    enwik8 (vocab 256, the standard byte-level benchmark); the zip is read in memory and checked."""
+    if name == "shakespeare":
+        stream, vocab, _ = char_stream(load_text())
+        return stream, vocab
+    if name != "enwik8":
+        raise ValueError(f"unknown dataset {name!r}")
+    if not os.path.exists(ENWIK8_BYTES_PATH):
+        import io
+        import zipfile
+        print("Downloading enwik8 (36 MB zip, 100 MB raw)...", flush=True)
+        with urllib.request.urlopen(ENWIK8_URL, timeout=300) as resp:
+            raw = zipfile.ZipFile(io.BytesIO(resp.read())).read("enwik8")
+        if len(raw) != 100_000_000 or not raw.startswith(b"<mediawiki"):
+            raise RuntimeError("unexpected enwik8 contents; refusing to use the download")
+        with open(ENWIK8_BYTES_PATH, "wb") as f:
+            f.write(raw)
+    raw = np.fromfile(ENWIK8_BYTES_PATH, dtype=np.uint8)
+    print(f"Loaded enwik8: {len(raw)} bytes, vocab 256", flush=True)
+    return raw, 256
+
+
 def char_stream(text: str) -> tuple[np.ndarray, int, dict[int, str]]:
     chars = sorted(set(text))
     char_to_int = {ch: i for i, ch in enumerate(chars)}

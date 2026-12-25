@@ -19,4 +19,5 @@ uv pip install --python .venv/bin/python -U "jax[cuda13]" || uv pip install --py
 
 # fetch the dataset now (compute nodes may not have internet)
 .venv/bin/python -c "from sphota.main import load_text; print(len(load_text()), 'chars')"
-echo "setup done; submit with: sbatch osc/gpu_bench.slurm"
+.venv/bin/python -c "from sphota.main import data_stream; data_stream('enwik8')"
+echo "setup done; submit with: sbatch osc/enwik8_race.slurm"

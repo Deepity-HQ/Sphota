@@ -45,7 +45,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from sphota.main import char_stream, load_text
+from sphota.main import data_stream
 
 
 def adam_init(params):
@@ -109,9 +109,10 @@ def main() -> None:
     ap.add_argument("--feedback", choices=["psi", "exact"], default="psi")
     ap.add_argument("--check", action="store_true", help="verify DKP (exact feedback) against jax.grad, then exit")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--data", choices=["shakespeare", "enwik8"], default="shakespeare")
     args = ap.parse_args()
 
-    stream, vocab, _ = char_stream(load_text())
+    stream, vocab = data_stream(args.data)
     data = jnp.asarray(stream.astype(np.int32))
     held = len(stream) - args.eval_n
     train_end = held - 32

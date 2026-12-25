@@ -17,7 +17,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from sphota.main import char_stream, load_text
+from sphota.main import data_stream
 
 
 class Block(nn.Module):
@@ -62,6 +62,7 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--tokens", type=int, default=0, help="stop after this many tokens instead (clock ignored)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--data", choices=["shakespeare", "enwik8"], default="shakespeare")
     ap.add_argument("--device", default="cpu", help="cpu or cuda")
     args = ap.parse_args()
     torch.set_num_threads(1)
@@ -69,7 +70,7 @@ def main() -> None:
     sync = torch.cuda.synchronize if dev.type == "cuda" else (lambda: None)
     torch.manual_seed(args.seed)
 
-    stream, vocab, _ = char_stream(load_text())
+    stream, vocab = data_stream(args.data)
     data = torch.from_numpy(stream.astype(np.int64)).to(dev)
     held = len(stream) - args.eval_n                      # same held-out tail as wallclock (window 32)
     train_end = held - 32
