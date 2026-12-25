@@ -21,9 +21,9 @@ PY=.venv/bin/python
 NEW="--arm dkp --layers 4 --width 312 --no-read --inter-fb kp --zero-init V,U --wd-out 0 --wd 0.1 --wd-u 0 --echo 4"
 
 echo "== GPU"; nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
-echo "== frameworks see the GPU?"
-$PY -c "import jax; print('jax', jax.__version__, jax.devices())"
-$PY -c "import torch; print('torch', torch.__version__, torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+echo "== frameworks see the GPU? (stop here if not, so no GPU time is wasted)"
+$PY -c "import jax; d = jax.devices(); print('jax', jax.__version__, d); assert d[0].platform == 'gpu', 'JAX has no GPU'" || exit 1
+$PY -c "import torch; print('torch', torch.__version__, torch.cuda.is_available(), torch.cuda.get_device_name(0))" || exit 1
 
 echo "== gradient checks on GPU"
 $PY -m sphota.hippo --arm dkp --check --echo 1 --layers 2 --width 64 --no-read | tail -1

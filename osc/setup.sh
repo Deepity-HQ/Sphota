@@ -14,7 +14,8 @@ fi
 mkdir -p logs                          # the Slurm job writes its log here
 uv sync
 # JAX with GPU support: try the CUDA 13 wheels, fall back to CUDA 12 if the node's driver is older.
-uv pip install -U "jax[cuda13]" || uv pip install -U "jax[cuda12]"
+uv pip install --python .venv/bin/python -U "jax[cuda13]" || uv pip install --python .venv/bin/python -U "jax[cuda12]"
+.venv/bin/python -c "import jax; print('jax', jax.__version__)"   # fails loudly here if JAX is missing
 
 # fetch the dataset now (compute nodes may not have internet)
 .venv/bin/python -c "from sphota.main import load_text; print(len(load_text()), 'chars')"
