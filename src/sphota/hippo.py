@@ -38,6 +38,7 @@ that the DKP updates with exact feedback equal jax.grad of the matching one-step
 """
 
 import argparse
+import functools
 import math
 import time
 
@@ -100,6 +101,12 @@ def main() -> None:
                     help="dkp: send each layer's error back this many steps through time, through learned "
                          "feedback (KP copies of U; between layers and to the output as in DKP). 1 = plain DKP. "
                          "Needs --no-read")
+    ap.add_argument("--hippo", type=int, default=0,
+                    help="hippocampal memory: store every step (top-layer state + the byte that followed) in a "
+                         "per-stream store of this many entries; read the top --recall by a fixed random index. "
+                         "Keeps writing during evaluation. Needs --echo and --no-read")
+    ap.add_argument("--recall", type=int, default=32, help="entries retrieved per step from the hippocampal store")
+    ap.add_argument("--index-dim", type=int, default=64, help="size of the fixed random retrieval index")
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--wd", type=float, default=1.0, help="dkp: decoupled weight decay on Vh, Vo and the Psis")
     ap.add_argument("--wd-out", type=float, default=-1,
@@ -155,6 +162,11 @@ def main() -> None:
                                else jax.random.normal(kl[4 * l + 2], (vocab, H)) / math.sqrt(H))
     psi = {"h": jnp.zeros((H, vocab)), "o": jnp.zeros((A, vocab)), "q": jnp.zeros((H, A))}
     assert not (args.echo and READ), "--echo needs --no-read"
+    S, KR, D = args.hippo, args.recall, args.index_dim
+    HIP = S > 0
+    assert not HIP or S % args.chunk == 0, "--hippo must be a multiple of --chunk"
+    assert not HIP or args.echo, "--hippo needs --echo"
+    R_idx = jax.random.normal(jax.random.PRNGKey(args.seed + 3000), (D, H)) / math.sqrt(H)   # fixed, never learned
     ku = jax.random.split(jax.random.PRNGKey(args.seed + 2000), L)
     for l in range(L if args.echo else 0):                # KP feedback for each recurrent matrix
         psi[f"u{l}"] = (jnp.zeros((H, H)) if "U" in ZI else jax.random.normal(ku[l], (H, H)) * (0.9 / math.sqrt(H)))
@@ -167,8 +179,51 @@ def main() -> None:
     starts = jnp.asarray((np.arange(B) * (train_end - T - 2) // B + 1).astype(np.int32))
 
     # ---- buffer: a ring of N slots per stream; ptr = next slot to write, n = entries written ----
+    def empty_mem(nb):
+        return {"Hm": jnp.zeros((nb, S, H), jnp.bfloat16), "Cm": jnp.zeros((nb, S), jnp.int32),
+                "Rm": jnp.zeros((nb, S, D)), "mp": jnp.zeros((), jnp.int32), "mn": jnp.zeros((), jnp.int32)}
+
+    def empty_work(nb):                                   # working buffer: this chunk's steps, readable at once
+        return {"Hc": jnp.zeros((nb, T, H)), "Cc": jnp.zeros((nb, T), jnp.int32)}
+
+    def index(h):                                         # fixed random retrieval code, unit length
+        r = h @ R_idx.T
+        return r / (jnp.linalg.norm(r, axis=-1, keepdims=True) + 1e-6)
+
+    def mem_read(p, M, Wb, t, h, hq, lin_q, lin_o):
+        """Retrieve the top-KR stored entries by index similarity, add the working buffer's steps before t
+        (this chunk), then a learned soft read over all of them. Stored states are data (no credit into the
+        past). lin_q / lin_o apply Wq / Vo (with feedback)."""
+        nb = h.shape[0]
+        valid = jnp.arange(S) < M["mn"]
+        sim = jnp.einsum("bd,bsd->bs", index(jax.lax.stop_gradient(h)), M["Rm"])
+        _, ix = jax.lax.top_k(jnp.where(valid, sim, -1e30), KR)                         # (nb, KR)
+        Hr = jnp.concatenate([jnp.take_along_axis(M["Hm"], ix[..., None], 1).astype(jnp.float32), Wb["Hc"]], 1)
+        Cr = jnp.concatenate([jnp.take_along_axis(M["Cm"], ix, 1), Wb["Cc"]], 1)
+        ok = jnp.concatenate([jnp.broadcast_to(valid[ix], (nb, KR)), jnp.broadcast_to(jnp.arange(T) < t, (nb, T))], 1)
+        # same as projecting every candidate (k_j = Wk h_j, v_j = Wv [h_j; e(c_j)]), reordered so the weights
+        # touch the query and the averaged states once per head instead of every candidate
+        q = lin_q(hq).reshape(nb, NH, DK)
+        qk = jnp.einsum("bhd,hdf->bhf", q, p["Wk"].reshape(NH, DK, H))                 # Wk^T q per head
+        u = jnp.einsum("bhf,bkf->bhk", qk, Hr) * SQ
+        u = jnp.where(ok[:, None, :], u, -1e30)
+        a = jax.nn.softmax(u, -1) * ok[:, None, :]
+        sbar = jnp.einsum("bhk,bkf->bhf", a, jnp.concatenate([Hr, emb[Cr]], -1))        # attention-averaged states
+        o = jnp.einsum("bhf,hdf->bhd", sbar, p["Wv"].reshape(NH, DK, H + E)).reshape(nb, A)
+        return lin_o(o)
+
+    def work_write(Wb, t, h, y):
+        return {"Hc": Wb["Hc"].at[:, t].set(jax.lax.stop_gradient(h)), "Cc": Wb["Cc"].at[:, t].set(y)}
+
+    def mem_flush(M, Wb):                                 # once per chunk: the working buffer joins the store
+        i = M["mp"]
+        Hc = jax.lax.stop_gradient(Wb["Hc"])
+        up = jax.lax.dynamic_update_slice_in_dim
+        return {"Hm": up(M["Hm"], Hc.astype(jnp.bfloat16), i, 1), "Cm": up(M["Cm"], Wb["Cc"], i, 1),
+                "Rm": up(M["Rm"], index(Hc), i, 1), "mp": (i + T) % S, "mn": jnp.minimum(M["mn"] + T, S)}
+
     def empty_state(nb):
-        return {"h": tuple(jnp.zeros((nb, H)) for _ in range(L)), "Hb": jnp.zeros((nb, N, H)), "Cb": jnp.zeros((nb, N), jnp.int32),
+        return {**({"M": empty_mem(nb)} if HIP else {}), "h": tuple(jnp.zeros((nb, H)) for _ in range(L)), "Hb": jnp.zeros((nb, N, H)), "Cb": jnp.zeros((nb, N), jnp.int32),
                 "Kb": jnp.zeros((nb, N, NH, DK)), "Vb": jnp.zeros((nb, N, NH, DK)),
                 "ptr": jnp.zeros((), jnp.int32), "n": jnp.zeros((), jnp.int32)}
 
@@ -315,7 +370,7 @@ def main() -> None:
 
     # ---- echo: DKP plus K steps of credit through time, every backward path through learned feedback ----
     @jax.custom_vjp
-    def fb_lin(x, Wm, F):                                 # y = x W^T; the error goes back to x through F, not W
+    def fb_lin_vjp(x, Wm, F):                                 # y = x W^T; the error goes back to x through F, not W
         return x @ Wm.T
 
     def fb_fwd(x, Wm, F):
@@ -325,16 +380,23 @@ def main() -> None:
         x, F = res
         return dy @ F, dy.T @ x, jnp.zeros_like(F)
 
-    fb_lin.defvjp(fb_fwd, fb_bwd)
+    fb_lin_vjp.defvjp(fb_fwd, fb_bwd)
 
-    def echo_loss(p, psi, st, xs, ys, K, exact_out, inter_exact):
+    def echo_loss(p, psi, st, xs, ys, K, exact_out, inter_exact, plain=False):
         sg = jax.lax.stop_gradient
+        fb_lin = (lambda x_, W_, F_: x_ @ W_.T) if plain else fb_lin_vjp   # plain: ordinary autograd (for --check)
         Fh = [p[pn("Vh", l)] if exact_out else psi[pn("h", l)].T for l in range(L)]
         Fw = [None] + [p[pn("W", l)] if inter_exact else psi[f"w{l}"].T for l in range(1, L)]
         Fu = [p[pn("U", l)] if inter_exact else psi[f"u{l}"].T for l in range(L)]
         Fh, Fw, Fu = sg(Fh), sg(Fw), sg(Fu)
 
-        def step(hprev, inp):
+        Fq = sg(p["Wq"] if exact_out else psi["q"].T)
+        Fo = sg(p["Vo"] if exact_out else psi["o"].T)
+
+        M = st.get("M")
+
+        def step(carry, inp):
+            hprev, Wb = carry
             x, y, t = inp
             cut = t % K == 0                              # credit reaches back at most K steps
             hprev = jax.tree.map(lambda a_: jnp.where(cut, sg(a_), a_), hprev)
@@ -344,17 +406,27 @@ def main() -> None:
                 inp_ = jnp.tanh(pre + fb_lin(hprev[l], p[pn("U", l)], Fu[l]) + p[pn("b", l)])
                 hs.append(inp_)
             logits = sum(fb_lin(hs[l], p[pn("Vh", l)], Fh[l]) for l in range(L)) + p["c"]
+            if HIP:
+                h = hs[-1]
+                hq = h if args.query_credit != "none" else sg(h)
+                logits = logits + mem_read(p, M, Wb, t, h, hq, lambda z: fb_lin(z, p["Wq"], Fq),
+                                           lambda z: fb_lin(z, p["Vo"], Fo))
+                Wb = work_write(Wb, t, h, y)
             lp = jax.nn.log_softmax(logits)
-            return tuple(hs), -jnp.take_along_axis(lp, y[:, None], 1).mean()
+            return (tuple(hs), Wb), -jnp.take_along_axis(lp, y[:, None], 1).mean()
 
-        hs, losses = jax.lax.scan(step, st["h"], (xs, ys, jnp.arange(T)))
-        return losses.mean(), hs
+        Wb0 = empty_work(xs.shape[1]) if HIP else None
+        (hs, Wb), losses = jax.lax.scan(step, (st["h"], Wb0), (xs, ys, jnp.arange(T)))
+        return losses.mean(), (hs, Wb)
 
     def echo_grads(p, psi, st, xs, ys, K, exact_out=False, inter_exact=False):
-        (_, hs), g = jax.value_and_grad(echo_loss, has_aux=True)(p, psi, st, xs, ys, K, exact_out, inter_exact)
-        return g, {**st, "h": jax.tree.map(jax.lax.stop_gradient, hs)}
+        (_, (hs, Wb)), g = jax.value_and_grad(echo_loss, has_aux=True)(p, psi, st, xs, ys, K, exact_out, inter_exact)
+        new = {**st, "h": jax.tree.map(jax.lax.stop_gradient, hs)}
+        if HIP:
+            new["M"] = mem_flush(st["M"], Wb)
+        return g, new
 
-    @jax.jit
+    @functools.partial(jax.jit, donate_argnums=(3,))      # update the store in place
     def train_dkp(p, opt, psi, st, pos, lr):
         xs, ys = chunk_tokens(pos)
         if args.echo:
@@ -392,14 +464,48 @@ def main() -> None:
             if READ:
                 _, o = read(p, st, (h @ p["Wq"].T).reshape(1, NH, DK))
                 logits = logits + o.reshape(1, A) @ p["Vo"].T
+            if HIP:                                       # the store keeps writing: it remembers this document
+                tt = (i - idx[0]) % T
+                logits = logits + mem_read(p, st["M"], st["Wb"], tt, h, h, lambda z: z @ p["Wq"].T,
+                                           lambda z: z @ p["Vo"].T)
             lp = jax.nn.log_softmax(logits)[0]
-            return write(p, st, h, y, hs), (jnp.argmax(lp) == y[0], -lp[y[0]])
+            st2 = write(p, st, h, y, hs)
+            if HIP:
+                Wb = work_write(st["Wb"], tt, h, y)
+                M = jax.lax.cond(tt == T - 1, mem_flush, lambda M_, W_: M_, st["M"], Wb)
+                st2 = {**st2, "M": M, "Wb": jax.lax.cond(tt == T - 1, lambda: empty_work(1), lambda: Wb)}
+            return st2, (jnp.argmax(lp) == y[0], -lp[y[0]])
 
-        _, (hit, nll) = jax.lax.scan(step, empty_state(1), idx)
+        st0 = empty_state(1)
+        if HIP:
+            st0 = {**st0, "Wb": empty_work(1)}
+        _, (hit, nll) = jax.lax.scan(step, st0, idx)
         return hit[2000:].mean(), nll[2000:].mean() / math.log(2)
 
     st = empty_state(B)
     pos = starts
+
+    if args.check and HIP:
+        # memory path: DKP with exact feedback must equal plain autograd of the same forward (stored states = data)
+        p_chk = {**params, **{pn("Vh", l): jax.random.normal(k[7], params[pn("Vh", l)].shape) * 0.1 for l in range(L)},
+                 "Vo": jax.random.normal(k[6], params["Vo"].shape) * 0.1}
+        s_chk = st
+        for _ in range(3):                                # warm the store past --recall entries
+            xs, ys = chunk_tokens(pos)
+            _, s_chk = jax.jit(lambda p_, s_: echo_grads(p_, psi, s_, xs, ys, args.echo, True, True))(p_chk, s_chk)
+            pos = pos + T
+        print(f"[check] store holds {int(s_chk['M']['mn'])} entries per stream")
+        xs, ys = chunk_tokens(pos)
+        ref = jax.grad(lambda p_: echo_loss(p_, psi, s_chk, xs, ys, args.echo, True, True, plain=True)[0])(p_chk)
+        mine, _ = jax.jit(lambda p_: echo_grads(p_, psi, s_chk, xs, ys, args.echo, True, True))(p_chk)
+        ok = True
+        for name in params:
+            r, m = np.asarray(ref[name]).ravel(), np.asarray(mine[name]).ravel()
+            rel = np.linalg.norm(r - m) / (np.linalg.norm(r) + 1e-30)
+            ok &= rel < 1e-4 or np.linalg.norm(r) == 0
+            print(f"[check hippo] {name:5s} |grad| {np.linalg.norm(r):.3e}  rel err {rel:.2e}")
+        print("[check] PASS" if ok else "[check] FAIL")
+        return
 
     if args.check and args.echo:
         # echo with K=1 must equal plain DKP, using the same (random, non-exact) feedback matrices
@@ -455,7 +561,7 @@ def main() -> None:
         else:
             params, opt, psi, st, pos = train_dkp(params, opt, psi, st, pos, lr)
 
-    saved = (params, opt, psi, st, pos)                  # compile before the clock starts
+    saved = (params, opt, psi, jax.tree.map(jnp.copy, st), pos)   # compile before the clock starts (st is donated)
     run_chunk(1.0)
     jax.block_until_ready(st["h"])
     jax.block_until_ready(evaluate(params))
@@ -463,7 +569,7 @@ def main() -> None:
 
     n_params = sum(int(np.prod(v.shape)) for v in params.values())
     print(f"[hippo] {args.arm} layers {L} ifb {args.inter_fb} width {H} buffer {N if READ else 0} heads {NH}x{DK} batch {B} chunk {T} "
-          f"trunc {args.trunc} echo {args.echo} zero {args.zero_init or '-'} cut {args.cut or '-'} qc {args.query_credit} lr {args.lr} wd {args.wd} wdo {args.wd_out} fb {args.feedback} params {n_params} seconds {args.seconds}", flush=True)
+          f"trunc {args.trunc} echo {args.echo} hippo {S}x{KR} zero {args.zero_init or '-'} cut {args.cut or '-'} qc {args.query_credit} lr {args.lr} wd {args.wd} wdo {args.wd_out} fb {args.feedback} params {n_params} seconds {args.seconds}", flush=True)
     every = args.eval_every or args.seconds
     train_time, tokens, next_eval = 0.0, 0, every
     budget = (lambda: tokens / args.tokens) if args.tokens else (lambda: train_time / args.seconds)
