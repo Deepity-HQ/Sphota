@@ -106,6 +106,8 @@ def main() -> None:
                          "per-stream store of this many entries; read the top --recall by a fixed random index. "
                          "Keeps writing during evaluation. Needs --echo and --no-read")
     ap.add_argument("--recall", type=int, default=32, help="entries retrieved per step from the hippocampal store")
+    ap.add_argument("--topk-groups", type=int, default=0, help="fast approximate retrieval: split the store into this "
+                    "many groups, keep each group's best entry, then the top --recall of those (0 = exact top-k)")
     ap.add_argument("--index-dim", type=int, default=64, help="size of the fixed random retrieval index")
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--wd", type=float, default=1.0, help="dkp: decoupled weight decay on Vh, Vo and the Psis")
@@ -163,6 +165,8 @@ def main() -> None:
     psi = {"h": jnp.zeros((H, vocab)), "o": jnp.zeros((A, vocab)), "q": jnp.zeros((H, A))}
     assert not (args.echo and READ), "--echo needs --no-read"
     S, KR, D = args.hippo, args.recall, args.index_dim
+    G = args.topk_groups
+    assert not G or (S % G == 0 and G >= KR), "--topk-groups must divide --hippo and be >= --recall"
     HIP = S > 0
     assert not HIP or S % args.chunk == 0, "--hippo must be a multiple of --chunk"
     assert not HIP or args.echo, "--hippo needs --echo"
@@ -181,7 +185,7 @@ def main() -> None:
     # ---- buffer: a ring of N slots per stream; ptr = next slot to write, n = entries written ----
     def empty_mem(nb):
         return {"Hm": jnp.zeros((nb, S, H), jnp.bfloat16), "Cm": jnp.zeros((nb, S), jnp.int32),
-                "Rm": jnp.zeros((nb, S, D)), "mp": jnp.zeros((), jnp.int32), "mn": jnp.zeros((), jnp.int32)}
+                "Rm": jnp.zeros((nb, S, D), jnp.bfloat16), "mp": jnp.zeros((), jnp.int32), "mn": jnp.zeros((), jnp.int32)}
 
     def empty_work(nb):                                   # working buffer: this chunk's steps, readable at once
         return {"Hc": jnp.zeros((nb, T, H)), "Cc": jnp.zeros((nb, T), jnp.int32)}
@@ -196,8 +200,15 @@ def main() -> None:
         past). lin_q / lin_o apply Wq / Vo (with feedback)."""
         nb = h.shape[0]
         valid = jnp.arange(S) < M["mn"]
-        sim = jnp.einsum("bd,bsd->bs", index(jax.lax.stop_gradient(h)), M["Rm"])
-        _, ix = jax.lax.top_k(jnp.where(valid, sim, -1e30), KR)                         # (nb, KR)
+        qi = index(jax.lax.stop_gradient(h)).astype(jnp.bfloat16)
+        sim = jnp.where(valid, jnp.einsum("bd,bsd->bs", qi, M["Rm"], preferred_element_type=jnp.float32), -1e30)
+        if G:                                             # group max (a cheap reduction), then top-k of G values
+            sg = sim.reshape(nb, G, S // G)
+            best = jnp.argmax(sg, -1)                                                   # (nb, G)
+            _, gi = jax.lax.top_k(jnp.max(sg, -1), KR)
+            ix = gi * (S // G) + jnp.take_along_axis(best, gi, 1)                       # (nb, KR)
+        else:
+            _, ix = jax.lax.top_k(sim, KR)                                              # (nb, KR)
         Hr = jnp.concatenate([jnp.take_along_axis(M["Hm"], ix[..., None], 1).astype(jnp.float32), Wb["Hc"]], 1)
         Cr = jnp.concatenate([jnp.take_along_axis(M["Cm"], ix, 1), Wb["Cc"]], 1)
         ok = jnp.concatenate([jnp.broadcast_to(valid[ix], (nb, KR)), jnp.broadcast_to(jnp.arange(T) < t, (nb, T))], 1)
@@ -220,7 +231,7 @@ def main() -> None:
         Hc = jax.lax.stop_gradient(Wb["Hc"])
         up = jax.lax.dynamic_update_slice_in_dim
         return {"Hm": up(M["Hm"], Hc.astype(jnp.bfloat16), i, 1), "Cm": up(M["Cm"], Wb["Cc"], i, 1),
-                "Rm": up(M["Rm"], index(Hc), i, 1), "mp": (i + T) % S, "mn": jnp.minimum(M["mn"] + T, S)}
+                "Rm": up(M["Rm"], index(Hc).astype(jnp.bfloat16), i, 1), "mp": (i + T) % S, "mn": jnp.minimum(M["mn"] + T, S)}
 
     def empty_state(nb):
         return {**({"M": empty_mem(nb)} if HIP else {}), "h": tuple(jnp.zeros((nb, H)) for _ in range(L)), "Hb": jnp.zeros((nb, N, H)), "Cb": jnp.zeros((nb, N), jnp.int32),
@@ -569,7 +580,7 @@ def main() -> None:
 
     n_params = sum(int(np.prod(v.shape)) for v in params.values())
     print(f"[hippo] {args.arm} layers {L} ifb {args.inter_fb} width {H} buffer {N if READ else 0} heads {NH}x{DK} batch {B} chunk {T} "
-          f"trunc {args.trunc} echo {args.echo} hippo {S}x{KR} zero {args.zero_init or '-'} cut {args.cut or '-'} qc {args.query_credit} lr {args.lr} wd {args.wd} wdo {args.wd_out} fb {args.feedback} params {n_params} seconds {args.seconds}", flush=True)
+          f"trunc {args.trunc} echo {args.echo} hippo {S}x{KR} groups {args.topk_groups} zero {args.zero_init or '-'} cut {args.cut or '-'} qc {args.query_credit} lr {args.lr} wd {args.wd} wdo {args.wd_out} fb {args.feedback} params {n_params} seconds {args.seconds}", flush=True)
     every = args.eval_every or args.seconds
     train_time, tokens, next_eval = 0.0, 0, every
     budget = (lambda: tokens / args.tokens) if args.tokens else (lambda: train_time / args.seconds)

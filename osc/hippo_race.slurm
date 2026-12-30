@@ -3,6 +3,8 @@
 # on enwik8, 15 minutes of training each (same as osc/enwik8_race.slurm, whose transformer ctx 128 batch 256
 # scored 68.63% / 1.571 bpc and whose recipe without memory scored 62.51% / 1.876).
 # The transformer here gets a 4x longer context (512), so its memory is not the handicap.
+# Its 15-minute, equal-time result is already known (job 9406817: 68.38% / 1.590 bpc); this job runs it
+# at equal tokens, capped at however many tokens the memory model reaches in its 15 minutes.
 #
 # Edit the account line, then from the repo root:  sbatch osc/hippo_race.slurm
 #SBATCH --job-name=sphota-hippo
@@ -28,11 +30,13 @@ $PY -c "import jax; d = jax.devices(); print('jax', jax.__version__, d); assert 
 $PY -c "import torch; assert torch.cuda.is_available(); print('torch', torch.__version__, torch.cuda.get_device_name(0))" || exit 1
 [ -f enwik8 ] || { echo "enwik8 missing: run bash osc/setup.sh on a login node first"; exit 1; }
 $PY -m sphota.hippo --data enwik8 --arm dkp --check --echo 4 --hippo 256 --recall 32 --layers 2 --width 64 --no-read --query-credit mirror | tail -1
+$PY -m sphota.hippo --data enwik8 --arm dkp --check --echo 4 --hippo 256 --recall 32 --layers 2 --width 64 --no-read --query-credit mirror --topk-groups 64 | tail -1
 
-echo "== DKP recipe + hippocampal store 4096, batch 256"
-$PY -m sphota.hippo $NEW $MEM --hippo 4096 --seconds $S --batch 256
-echo "== DKP recipe + hippocampal store 16384, batch 256"
-$PY -m sphota.hippo $NEW $MEM --hippo 16384 --seconds $S --batch 256
-echo "== transformer, 4 layers, context 512, batch 64, lr 2e-3"
-$PY -m sphota.transformer_baseline --data enwik8 --device cuda --seconds $S --eval-every $S --ctx 512 --batch 64 --lr 2e-3
+echo "== DKP recipe + hippocampal store 4096 (grouped retrieval), batch 256"
+$PY -m sphota.hippo $NEW $MEM --hippo 4096 --topk-groups 256 --seconds $S --batch 256 | tee logs/osc_hippo_run1.tmp
+NTOK=$(grep -o 'tokens= *[0-9]*' logs/osc_hippo_run1.tmp | tail -1 | grep -o '[0-9]*$'); rm -f logs/osc_hippo_run1.tmp
+echo "== transformer, 4 layers, context 512, batch 64, lr 2e-3, capped at the same $NTOK tokens (equal data)"
+[ -n "$NTOK" ] && $PY -m sphota.transformer_baseline --data enwik8 --device cuda --tokens $NTOK --ctx 512 --batch 64 --lr 2e-3
+echo "== DKP recipe + hippocampal store 16384 (grouped retrieval), batch 256 (last: the 1-hour limit may cut it)"
+$PY -m sphota.hippo $NEW $MEM --hippo 16384 --topk-groups 512 --seconds $S --batch 256
 echo "== done"
